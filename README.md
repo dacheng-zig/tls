@@ -1,10 +1,12 @@
 # tls
 
-English | [简体中文](./README.zh_CN.md)
+[English](README.md) | [简体中文](README.zh_CN.md)
 
-A modern, zero-dependency, pure-Zig TLS 1.3 and TLS 1.2 library built directly on Zig 0.17 `std.Io` and `std.crypto`.
+[![Zig 0.17+](https://img.shields.io/badge/Zig-0.17%2B-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-2563eb)](build.zig.zon)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 
-> **Zig `0.17+`** · **Zero dependencies** · **Pure Zig (`std.crypto`)** · **Runtime-agnostic (`std.Io` & `zio`)** · **[MIT License](./LICENSE)**
+**A modern, zero-dependency, pure-Zig TLS 1.3 and TLS 1.2 library**, built directly on Zig 0.17 `std.Io` and `std.crypto`.
 
 ---
 
@@ -18,7 +20,7 @@ Key design goals:
 
 - **Zero runtime coupling**: operates strictly over `*std.Io.Reader` and `*std.Io.Writer`, so it works seamlessly with `std.Io.net.Stream`, `zio.net.Stream`, or in-memory test streams without depending on `zio` or any external package.
 - **Zero hand-rolled cryptography**: 100% of AEAD, HKDF, HMAC, SHA-2, ECDH, ML-KEM-768, ECDSA, Ed25519, and X.509 signature verification delegates directly to `std.crypto`.
-- **High performance & low memory footprint**: in-place AEAD encrypt/decrypt requires only **2 record buffers (~33 KiB)** per connection (half of `std.crypto.tls.Client`), with **zero heap allocations** on the steady-state data path.
+- **High performance & low memory footprint**: in-place AEAD encrypt/decrypt requires only **2 record buffers (~33 KiB)** per connection (half of `std.crypto.tls.Client`). `Connection` data-path methods (`next`, `read`, `write`, `writeAll`, `close`) take no `std.mem.Allocator`, guaranteeing **zero heap allocations** at compile time.
 - **Lock-free full-duplex concurrency**: read-half and write-half cipher states are physically disjoint with atomic shutdown and `KeyUpdate` coordination — one fiber/thread can read while another writes without a mutex.
 - **Idiomatic `std.Io` DX**: explicit verification policies (no silent insecure defaults), standard `std.Io.Reader` / `std.Io.Writer` adapters, structured `Alert` diagnostics, and Wireshark `SSLKEYLOGFILE` support.
 
@@ -52,14 +54,10 @@ Legacy and weakened mechanisms are rejected by design:
 
 ## Installation
 
-Add `tls` to your `build.zig.zon`:
+Fetch `tls` via `zig fetch`:
 
-```zig
-.dependencies = .{
-    .tls = .{
-        .path = "../tls", // or .url + .hash once published
-    },
-},
+```bash
+zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.0
 ```
 
 Wire the module in `build.zig`:
@@ -223,19 +221,25 @@ Be aware of the explicit boundaries of this library before deploying to hostile 
 
 ## Testing & Verification
 
-```sh
+- **Offline tests (`zig build test`)**: require Zig `0.17+` only (zero external dependencies).
+- **Interop tests (`zig build interop_test`)**: require local `openssl` and `go` on `PATH`.
+
+```bash
 # Format verification
 zig build fmt
 
-# Offline test suite (unit tests, official RFC 8448 §3 vectors, full loopback matrix, fuzz smoke)
-zig build test
+# Offline test suite (unit tests, RFC 8448 §3 vectors, loopback matrix, fuzz smoke)
+zig build test --summary all
+
+# Fuzz wire codecs
+zig build test --fuzz=500K --summary all
 
 # Live interoperability against local OpenSSL and Go crypto/tls
-zig build interop_test
+zig build interop_test --summary all
 
-# ReleaseFast verification
-zig build test -Doptimize=ReleaseFast
-zig build interop_test -Doptimize=ReleaseFast
+# Release verification
+zig build test -Doptimize=fast --summary all
+zig build interop_test -Doptimize=fast --summary all
 ```
 
 What is verified:
@@ -246,6 +250,14 @@ What is verified:
 
 ---
 
+## FAQ
+
+- **Why must `input.buffer` be writable and at least `16,645 B` (`input_buffer_len`)?** `Connection` decrypts each TLS ciphertext record in place directly inside `input.buffer` (max RFC 8446 record size `5 + 16,640 = 16,645 B`) and hands back a zero-copy slice via `next()`. This cuts per-connection TLS buffers in half (~33 KiB vs ~66 KiB in `std.crypto.tls.Client`).
+- **How do I read and write concurrently on one `Connection` (e.g. in `zio` fibers)?** Read-half and write-half cipher states are physically disjoint with atomic close/`KeyUpdate` flags: one fiber/thread may call `read` / `next` while another concurrently calls `write` / `writeAll` / `close` without a mutex. Do not issue concurrent reads from multiple tasks or concurrent writes from multiple tasks.
+- **Can `tls` connect to servers with RSA certificates if RSA signing isn't supported?** Yes. Peer certificate verification fully supports RSA (2048/3072/4096-bit PKCS#1 v1.5 and PSS), ECDSA, and Ed25519 via `std.crypto.Certificate`. Only **local private-key signing** (your own mTLS client cert or TLS 1.3 server cert) is restricted to ECDSA (P-256 / P-384) and Ed25519 because `std.crypto` does not provide constant-time RSA private-key signing.
+
+---
+
 ## License
 
-Released under the [MIT License](./LICENSE). Copyright (c) 2026 Dacheng Gao.
+MIT — Copyright (c) 2026 Dacheng Gao. See [LICENSE](LICENSE).

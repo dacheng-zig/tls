@@ -1,10 +1,12 @@
 # tls
 
-[English](./README.md) | 简体中文
+[English](README.md) | [简体中文](README.zh_CN.md)
 
-面向 Zig 0.17 的现代、零依赖、纯 Zig TLS 1.3 / 1.2 基础库，直接构建在 `std.Io` 与 `std.crypto` 之上。
+[![Zig 0.17+](https://img.shields.io/badge/Zig-0.17%2B-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-2563eb)](build.zig.zon)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 
-> **Zig `0.17+`** · **零外部依赖** · **纯 Zig（`std.crypto`）** · **运行时无关（兼容 `std.Io` 与 `zio`）** · **[MIT License](./LICENSE)**
+**面向 Zig 0.17 的现代、零依赖、纯 Zig TLS 1.3 / 1.2 基础库**，直接构建在 `std.Io` 与 `std.crypto` 之上。
 
 ---
 
@@ -18,7 +20,7 @@ Zig 标准库 `std.crypto.tls` 目前在生产基础设施场景仍有明显缺�
 
 - **零运行时耦合**：核心严格面向 `*std.Io.Reader` 与 `*std.Io.Writer`，无需依赖 `zio` 或任何第三方包，即可原生运行在 `std.Io.net.Stream`、`zio.net.Stream` 及纯内存测试流之上。
 - **零手写密码原语**：AEAD、HKDF、HMAC、SHA-2、ECDH、ML-KEM-768、ECDSA、Ed25519 与 X.509 验签 100% 委托给 `std.crypto`。
-- **高性能与低内存占用**：原地 AEAD 加解密使单连接仅需 **2 块 record 缓冲（约 33 KiB）**（仅为 `std.crypto.tls.Client` 的一半），稳态数据面 **0 堆分配**。
+- **高性能与低内存占用**：原地 AEAD 加解密使单连接仅需 **2 块 record 缓冲（约 33 KiB）**（仅为 `std.crypto.tls.Client` 的一半）。`Connection` 的数据面方法（`next`、`read`、`write`、`writeAll`、`close`）均不接收 `std.mem.Allocator`，在**编译期即保证 0 堆分配**。
 - **无锁全双工并发**：读半区与写半区加密状态物理隔离，仅通过轻量原子状态协调 `close_notify` 与 `KeyUpdate`，天然契合 `zio` 一协程读、一协程写的并发模型。
 - **贴近 `std.Io` 的友好 DX**：强制显式选择证书校验策略（杜绝静默不安全默认）、提供标准 `std.Io.Reader` / `std.Io.Writer` 适配器、保留对端具体 `Alert` 诊断码并支持 Wireshark `SSLKEYLOGFILE`。
 
@@ -50,14 +52,10 @@ Zig 标准库 `std.crypto.tls` 目前在生产基础设施场景仍有明显缺�
 
 ## 安装接入
 
-在 `build.zig.zon` 中添加依赖：
+使用 `zig fetch` 拉取 `tls`：
 
-```zig
-.dependencies = .{
-    .tls = .{
-        .path = "../tls", // 发布后替换为 .url 与 .hash
-    },
-},
+```bash
+zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.0
 ```
 
 在 `build.zig` 中导入模块：
@@ -221,19 +219,25 @@ src/
 
 ## 测试与验证
 
-```sh
+- **离线测试（`zig build test`）**：仅需 Zig `0.17+`（零外部依赖）。
+- **互操作测试（`zig build interop_test`）**：需本机 `PATH` 中具备 `openssl` 与 `go`。
+
+```bash
 # 源码格式检查
 zig build fmt
 
 # 离线全量测试（模块单测、RFC 8448 §3 官方向量、本地回环矩阵、解析器 fuzz 冒烟）
-zig build test
+zig build test --summary all
+
+# 线协议解码器模糊测试
+zig build test --fuzz=500K --summary all
 
 # 真实互操作测试（依赖本机 OpenSSL 与 Go crypto/tls）
-zig build interop_test
+zig build interop_test --summary all
 
-# ReleaseFast 验证
-zig build test -Doptimize=ReleaseFast
-zig build interop_test -Doptimize=ReleaseFast
+# Release 模式验证
+zig build test -Doptimize=fast --summary all
+zig build interop_test -Doptimize=fast --summary all
 ```
 
 覆盖范围：
@@ -244,6 +248,14 @@ zig build interop_test -Doptimize=ReleaseFast
 
 ---
 
+## 常见问题（FAQ）
+
+- **为什么 `input.buffer` 必须可写且至少为 `16,645 B`（`input_buffer_len`）？** `Connection` 直接在 `input.buffer` 内原地解密整条 TLS 密文记录（RFC 8446 最大记录长度 `5 + 16,640 = 16,645 B`）并通过 `next()` 返回零拷贝切片，从而把每连接 TLS 缓冲砍半（约 33 KiB，对比 `std.crypto.tls.Client` 的约 66 KiB）。
+- **如何在 `zio` 协程中并发读写同一条 `Connection`？** 读半区与写半区加密状态物理隔离，仅用原子标志协调关闭与 `KeyUpdate`：允许一个协程/线程调用 `read` / `next` 的同时，另一个协程/线程调用 `write` / `writeAll` / `close` 且无需加锁；不要从多个协程并发读或并发写。
+- **不支持 RSA 私钥签名，会影响连 RSA 证书的服务器吗？** 不会。对端证书验签通过 `std.crypto.Certificate` 完整支持 RSA（2048/3072/4096 位 PKCS#1 v1.5 与 PSS）、ECDSA 和 Ed25519；仅**自身亮出证书时的私钥签名**（mTLS 客户端或 TLS 1.3 服务端）限定为 ECDSA（P-256 / P-384）与 Ed25519，避免在 `std.crypto` 缺失 RSA 签名时手写存在侧信道风险的大数私钥运算。
+
+---
+
 ## 许可证
 
-基于 [MIT License](./LICENSE) 开源。Copyright (c) 2026 Dacheng Gao.
+MIT — Copyright (c) 2026 Dacheng Gao。详见 [LICENSE](LICENSE)。

@@ -1,10 +1,6 @@
-//! Modern, pure-Zig TLS 1.3 / 1.2 library built on `std.Io` and `std.crypto`.
+//! Pure-Zig TLS 1.3 and modern TLS 1.2 library over `*std.Io.Reader` and `*std.Io.Writer`.
 //!
-//! Designed as a small, deep, zero-dependency infrastructure layer that works
-//! identically over `std.Io.net.Stream`, `zio.net.Stream`, or any `*std.Io.Reader`
-//! and `*std.Io.Writer` pair without depending on any runtime.
-//!
-//! Quick start (client):
+//! Example (client):
 //! ```zig
 //! var input_buf: [tls.input_buffer_len]u8 = undefined;
 //! var output_buf: [tls.output_buffer_len]u8 = undefined;
@@ -32,14 +28,16 @@ pub const handshake = struct {
     pub const server = @import("handshake/server.zig");
 };
 
-// Top-level ergonomic exports
 pub const Connection = connection.Connection;
 pub const HandshakeInfo = connection.HandshakeInfo;
 pub const input_buffer_len = connection.input_buffer_len;
 pub const output_buffer_len = connection.output_buffer_len;
+pub const min_output_buffer_len = connection.min_output_buffer_len;
 
 pub const ClientConfig = handshake.client.ClientConfig;
 pub const ServerConfig = handshake.server.ServerConfig;
+pub const ServerIdentity = handshake.server.ServerIdentity;
+pub const CertSelector = handshake.server.CertSelector;
 pub const ClientAuth = handshake.server.ClientAuth;
 pub const KeyLog = handshake.stream.KeyLog;
 
@@ -54,21 +52,14 @@ pub const NamedGroup = wire.NamedGroup;
 pub const SignatureScheme = wire.SignatureScheme;
 pub const Alert = wire.Alert;
 
-/// Upgrades an existing transport reader/writer pair using a TLS 1.3 or modern
-/// TLS 1.2 (ECDHE + AEAD + EMS) client handshake.
-///
-/// Requirements:
-/// - `input.buffer` must be writable and at least `input_buffer_len` (16645) bytes.
-/// - `output.buffer` must be at least 2048 bytes (`output_buffer_len` = 16413 recommended).
+/// Upgrades `input`/`output` via a TLS 1.3 or modern TLS 1.2 (ECDHE + AEAD + EMS) client handshake.
+/// Requires `input.buffer.len >= input_buffer_len` (16645) and `output.buffer.len >= min_output_buffer_len` (2048).
 pub fn client(input: *Io.Reader, output: *Io.Writer, config: ClientConfig) !Connection {
     return handshake.client.handshake(input, output, config);
 }
 
-/// Upgrades an existing transport reader/writer pair using a TLS 1.3 server handshake.
-///
-/// Requirements:
-/// - `input.buffer` must be writable and at least `input_buffer_len` (16645) bytes.
-/// - `output.buffer` must be at least 2048 bytes (`output_buffer_len` = 16413 recommended).
+/// Upgrades `input`/`output` via a TLS 1.3 server handshake.
+/// Requires `input.buffer.len >= input_buffer_len` (16645) and `output.buffer.len >= min_output_buffer_len` (2048).
 pub fn server(input: *Io.Reader, output: *Io.Writer, config: ServerConfig) !Connection {
     return handshake.server.handshake(input, output, config);
 }

@@ -17,21 +17,8 @@ fn makeTrustStore(gpa: std.mem.Allocator, io: Io) !tls.TrustStore {
 const LoopbackResult = struct {
     client_info: tls.HandshakeInfo,
     server_info: tls.HandshakeInfo,
-    client_alpn_buf: [64]u8 = undefined,
-    client_alpn_len: usize = 0,
-    server_alpn_buf: [64]u8 = undefined,
-    server_alpn_len: usize = 0,
-
-    fn clientAlpn(self: *const LoopbackResult) ?[]const u8 {
-        return if (self.client_alpn_len == 0) null else self.client_alpn_buf[0..self.client_alpn_len];
-    }
-
-    fn serverAlpn(self: *const LoopbackResult) ?[]const u8 {
-        return if (self.server_alpn_len == 0) null else self.server_alpn_buf[0..self.server_alpn_len];
-    }
 };
 
-// Clean loopback helper (no double-join).
 fn runLoopback(
     io: Io,
     client_cfg: tls.ClientConfig,
@@ -50,8 +37,6 @@ fn runLoopback(
         cfg: tls.ServerConfig,
         payload_len: usize,
         res_info: tls.HandshakeInfo = undefined,
-        res_alpn_buf: [64]u8 = undefined,
-        res_alpn_len: usize = 0,
         err: ?anyerror = null,
 
         fn run(ctx: *@This()) void {
@@ -73,10 +58,6 @@ fn runLoopback(
             defer conn.deinit();
 
             ctx.res_info = conn.info;
-            if (conn.alpnProtocol()) |p| {
-                @memcpy(ctx.res_alpn_buf[0..p.len], p);
-                ctx.res_alpn_len = p.len;
-            }
 
             var remaining = ctx.payload_len;
             var tmp: [8192]u8 = undefined;
@@ -123,10 +104,6 @@ fn runLoopback(
         defer conn.deinit();
 
         res.client_info = conn.info;
-        if (conn.alpnProtocol()) |p| {
-            @memcpy(res.client_alpn_buf[0..p.len], p);
-            res.client_alpn_len = p.len;
-        }
 
         if (do_key_update) {
             conn.sendKeyUpdate(true) catch |e| {
@@ -216,8 +193,6 @@ fn runLoopback(
 
     thread.join();
     res.server_info = srv_ctx.res_info;
-    res.server_alpn_buf = srv_ctx.res_alpn_buf;
-    res.server_alpn_len = srv_ctx.res_alpn_len;
 
     return .{ .client_err = client_err, .server_err = srv_ctx.err, .res = res };
 }
@@ -320,8 +295,8 @@ test "TLS 1.3 HelloRetryRequest, ALPN, SNI selector, P-384 and Ed25519 server ce
         try testing.expect(r.res.client_info.hello_retry_request);
         try testing.expect(r.res.server_info.hello_retry_request);
         try testing.expectEqual(tls.NamedGroup.secp256r1, r.res.client_info.named_group);
-        try testing.expectEqualStrings("http/1.1", r.res.clientAlpn().?);
-        try testing.expectEqualStrings("http/1.1", r.res.serverAlpn().?);
+        try testing.expectEqualStrings("http/1.1", r.res.client_info.alpnProtocol().?);
+        try testing.expectEqualStrings("http/1.1", r.res.server_info.alpnProtocol().?);
     }
 
     // 2. Ed25519 cert selected via SNI.
@@ -365,6 +340,35 @@ test "TLS 1.3 HelloRetryRequest, ALPN, SNI selector, P-384 and Ed25519 server ce
         try testing.expectEqual(error.TlsAlertUnrecognizedName, r.client_err.?);
         try testing.expectEqual(error.TlsUnrecognizedName, r.server_err.?);
         try testing.expectEqual(tls.Alert.Description.unrecognized_name, alert.description);
+    }
+
+    // 4. ALPN mismatch rejected when server sets require_alpn_match = true.
+    {
+        var cli_alert: tls.Alert = undefined;
+        var srv_alert: tls.Alert = undefined;
+        const r = try runLoopback(
+            io,
+            .{
+                .host = "p384.example.test",
+                .verification = .{ .verify_identity = &store },
+                .alpn_protocols = &.{"h2"},
+                .alert_out = &cli_alert,
+                .io = io,
+            },
+            .{
+                .identity = .{ .static = &p384_pair },
+                .alpn_protocols = &.{"http/1.1"},
+                .require_alpn_match = true,
+                .alert_out = &srv_alert,
+                .io = io,
+            },
+            "should fail",
+            false,
+        );
+        try testing.expectEqual(error.TlsAlertNoApplicationProtocol, r.client_err.?);
+        try testing.expectEqual(error.TlsNoApplicationProtocol, r.server_err.?);
+        try testing.expectEqual(tls.Alert.Description.no_application_protocol, cli_alert.description);
+        try testing.expectEqual(tls.Alert.Description.no_application_protocol, srv_alert.description);
     }
 }
 
@@ -461,16 +465,23 @@ test "Verification policies: verify_identity, verify_ca, self_signed, insecure_s
     var self_pair = try tls.CertKeyPair.fromPem(gpa, td.self_signed_crt, td.self_signed_key);
     defer self_pair.deinit(gpa);
 
-    // Wrong hostname fails under verify_identity...
+    // Wrong hostname fails under verify_identity and reports local bad_certificate alert...
     {
+        var cli_alert: tls.Alert = undefined;
         const r = try runLoopback(
             io,
-            .{ .host = "wrong.example.test", .verification = .{ .verify_identity = &store }, .io = io },
+            .{
+                .host = "wrong.example.test",
+                .verification = .{ .verify_identity = &store },
+                .alert_out = &cli_alert,
+                .io = io,
+            },
             .{ .identity = .{ .static = &srv_pair }, .io = io },
             "x",
             false,
         );
         try testing.expectEqual(error.CertificateHostMismatch, r.client_err.?);
+        try testing.expectEqual(tls.Alert.Description.bad_certificate, cli_alert.description);
     }
     // ...but succeeds under verify_ca (MySQL VERIFY_CA)!
     {
@@ -596,7 +607,7 @@ test "Adversarial: RFC 8446 §4.1.3 TLS 1.3 -> 1.2 downgrade sentinel rejected" 
     );
 }
 
-test "Fuzz smoke: wire Decoder and RecordHeader never panic on arbitrary input" {
+test "Fuzz smoke: wire and certificate decoders never panic on arbitrary input" {
     const Fuzz = struct {
         fn testOne(_: void, smith: *testing.Smith) anyerror!void {
             var buf: [256]u8 = undefined;
@@ -609,6 +620,8 @@ test "Fuzz smoke: wire Decoder and RecordHeader never panic on arbitrary input" 
             while (!dec.isEmpty()) {
                 _ = dec.readVec(u16) catch break;
             }
+            _ = tls.cert.verifyCertificateMessage(.tls_1_3, input, "localhost", .insecure_skip_verify, 0, true) catch {};
+            _ = tls.cert.verifyCertificateMessage(.tls_1_2, input, "localhost", .insecure_skip_verify, 0, false) catch {};
         }
     };
     try testing.fuzz({}, Fuzz.testOne, .{});

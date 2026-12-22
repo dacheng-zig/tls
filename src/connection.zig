@@ -1,14 +1,12 @@
-//! Established TLS connection with lock-free full-duplex concurrency and in-place AEAD.
+//! Established TLS connection with lock-free full-duplex I/O and in-place AEAD.
 //!
-//! Architecture:
-//! - Borrowed transport `*std.Io.Reader` (buffer >= `input_buffer_len`) and
-//!   `*std.Io.Writer` (buffer >= `output_buffer_len`). Zero heap allocations on the
-//!   data path; only 2 record buffers total (~33 KiB vs 4 buffers / ~66 KiB in std).
-//! - Read-half (`read_cipher`, `read_seq`, `cleartext`) and write-half (`write_cipher`,
-//!   `write_seq`) are physically disjoint so one `zio` fiber can read while another
-//!   writes concurrently without locks. Shared shutdown/key-update state is atomic.
-//! - Exposes both direct zero-overhead methods (`next`, `read`, `write`, `writeAll`,
-//!   `close`) and standard Zig 0.17 `std.Io.Reader` / `std.Io.Writer` adapters.
+//! Ownership & concurrency contract:
+//! - Transport `*std.Io.Reader` (`buffer.len >= input_buffer_len`) and `*std.Io.Writer`
+//!   (`buffer.len >= min_output_buffer_len`) are borrowed from the caller.
+//! - Read-half (`read_cipher`, `read_seq`, `cleartext`, `post_hs`) and write-half
+//!   (`write_cipher`, `write_seq`) are disjoint: one task may read while another writes
+//!   without a mutex. Concurrent reads or concurrent writes are not permitted.
+//! - Data-path methods perform zero heap allocations.
 
 const std = @import("std");
 const Io = std.Io;
@@ -18,49 +16,72 @@ const crypto = @import("crypto.zig");
 
 pub const input_buffer_len: usize = wire.max_ciphertext_record_len; // 16645
 pub const output_buffer_len: usize = wire.max_encrypted_record_len; // 16413
+pub const min_output_buffer_len: usize = wire.min_output_buffer_len; // 2048
 
-/// Diagnostic metadata captured during the TLS handshake.
+/// Negotiated parameters captured during the TLS handshake. Safe to copy by value.
 pub const HandshakeInfo = struct {
     version: wire.Version,
     cipher_suite: wire.CipherSuite,
     named_group: wire.NamedGroup,
-    alpn_protocol: ?[]const u8 = null,
-    /// True if peer presented a verified certificate (always true for verified client
-    /// connections; true on server when mTLS client presented a cert).
+    alpn_buf: [255]u8 = undefined,
+    alpn_len: u8 = 0,
+    /// True if peer presented a verified certificate.
     peer_authenticated: bool = false,
     /// True if TLS 1.3 HelloRetryRequest occurred.
     hello_retry_request: bool = false,
     /// True if TLS 1.2 Extended Master Secret (RFC 7627) was negotiated.
     extended_master_secret: bool = false,
+
+    pub fn alpnProtocol(self: *const HandshakeInfo) ?[]const u8 {
+        if (self.alpn_len == 0) return null;
+        return self.alpn_buf[0..self.alpn_len];
+    }
+
+    pub fn setAlpn(self: *HandshakeInfo, proto: ?[]const u8) void {
+        if (proto) |p| {
+            const n = @min(p.len, self.alpn_buf.len);
+            @memcpy(self.alpn_buf[0..n], p[0..n]);
+            self.alpn_len = @intCast(n);
+        } else {
+            self.alpn_len = 0;
+        }
+    }
+};
+
+const PostHandshakeParser = union(enum) {
+    idle,
+    header: struct {
+        buf: [4]u8 = undefined,
+        len: u8 = 0,
+    },
+    skip_ticket: usize,
+    key_update_body,
+
+    fn isIdle(self: PostHandshakeParser) bool {
+        return self == .idle;
+    }
 };
 
 pub const Connection = struct {
-    // Transport I/O (borrowed; owned by caller).
+    // Borrowed transport I/O.
     input: *Io.Reader,
     output: *Io.Writer,
 
-    // Read-half state (owned exclusively by reading task).
+    // Read-half state (reading task only).
     read_cipher: crypto.TrafficCipher,
     read_seq: u64 = 0,
-    /// Remaining unread plaintext bytes inside `input.buffer` from the last decrypted record.
+    /// Unread plaintext slice inside `input.buffer` from the last decrypted record.
     cleartext: []const u8 = &.{},
-    /// Reassembly buffer for rare fragmented TLS 1.3 post-handshake messages (e.g., tickets/KeyUpdate).
-    post_hs_hdr: [4]u8 = undefined,
-    post_hs_hdr_len: u8 = 0,
-    post_hs_remaining: usize = 0,
-    post_hs_type: wire.HandshakeType = .new_session_ticket,
-    post_hs_ku_byte: u8 = 0,
+    post_hs: PostHandshakeParser = .idle,
     peer_alert: ?wire.Alert = null,
 
-    // Write-half state (owned exclusively by writing task).
+    // Write-half state (writing task only).
     write_cipher: crypto.TrafficCipher,
     write_seq: u64 = 0,
 
-    // Shared metadata & atomic coordination between reader and writer.
+    // Immutable metadata and atomic cross-half coordination.
     info: HandshakeInfo,
     side: crypto.Side,
-    alpn_buf: [255]u8 = undefined,
-    alpn_len: u8 = 0,
     strict_close_notify: bool = false,
     state: std.atomic.Value(State) = std.atomic.Value(State).init(.open),
     key_update_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -102,9 +123,9 @@ pub const Connection = struct {
         strict_close_notify: bool,
     ) Connection {
         std.debug.assert(input.buffer.len >= input_buffer_len);
-        std.debug.assert(output.buffer.len >= 2048);
+        std.debug.assert(output.buffer.len >= min_output_buffer_len);
 
-        var conn: Connection = .{
+        return .{
             .input = input,
             .output = output,
             .read_cipher = read_cipher,
@@ -113,14 +134,6 @@ pub const Connection = struct {
             .side = side,
             .strict_close_notify = strict_close_notify,
         };
-        if (info.alpn_protocol) |proto| {
-            const n = @min(proto.len, conn.alpn_buf.len);
-            @memcpy(conn.alpn_buf[0..n], proto[0..n]);
-            conn.alpn_len = @intCast(n);
-            // Note: caller should read via `conn.alpnProtocol()` since `conn` may be moved by value.
-            conn.info.alpn_protocol = null;
-        }
-        return conn;
     }
 
     /// Zeroizes secret key material. Call after `close()` (or on error teardown).
@@ -131,8 +144,7 @@ pub const Connection = struct {
 
     /// Returns the negotiated ALPN protocol name, if any.
     pub fn alpnProtocol(self: *const Connection) ?[]const u8 {
-        if (self.alpn_len == 0) return null;
-        return self.alpn_buf[0..self.alpn_len];
+        return self.info.alpnProtocol();
     }
 
     /// Returns the last alert received from the peer, if any.
@@ -160,6 +172,8 @@ pub const Connection = struct {
             const rec = (try self.readOneRecord()) orelse return null;
             switch (rec.content_type) {
                 .application_data => {
+                    // RFC 8446 §5.1: handshake messages cannot interleave with application data.
+                    if (!self.post_hs.isIdle()) return self.failRead(error.TlsUnexpectedMessage);
                     if (rec.plaintext.len == 0) {
                         non_app_records += 1;
                         if (non_app_records > 32) return self.failRead(error.TlsTooManyEmptyRecords);
@@ -172,6 +186,7 @@ pub const Connection = struct {
                     const alert = wire.Alert.fromBytes(rec.plaintext[0..2].*);
                     self.peer_alert = alert;
                     if (alert.description == .close_notify) {
+                        if (!self.post_hs.isIdle()) return self.failRead(error.TlsUnexpectedMessage);
                         self.markPeerClosed();
                         return null;
                     }
@@ -246,6 +261,7 @@ pub const Connection = struct {
     pub fn sendKeyUpdate(self: *Connection, request_peer_update: bool) WriteError!void {
         if (!self.write_cipher.isTls13()) return;
         try self.ensureWritable();
+        self.key_update_requested.store(false, .release);
         const msg: [5]u8 = .{
             @backingInt(wire.HandshakeType.key_update),
             0,
@@ -288,19 +304,15 @@ pub const Connection = struct {
         self.output.flush() catch return self.failWrite();
     }
 
-    /// Wraps this connection as a standard Zig 0.17 `std.Io.Reader`.
+    /// Wraps this connection as a `std.Io.Reader`.
     pub fn reader(self: *Connection, buffer: []u8) Reader {
         return Reader.init(self, buffer);
     }
 
-    /// Wraps this connection as a standard Zig 0.17 `std.Io.Writer`.
+    /// Wraps this connection as a `std.Io.Writer`.
     pub fn writer(self: *Connection, buffer: []u8) Writer {
         return Writer.init(self, buffer);
     }
-
-    // -------------------------------------------------------------------------
-    // Internal helpers
-    // -------------------------------------------------------------------------
 
     fn readOneRecord(self: *Connection) ReadError!?crypto.DecryptResult {
         if (self.read_seq >= std.math.maxInt(u64) - 1) {
@@ -311,7 +323,7 @@ pub const Connection = struct {
         if (self.input.bufferedLen() == 0) {
             self.input.fillMore() catch |err| switch (err) {
                 error.EndOfStream => {
-                    if (self.strict_close_notify) {
+                    if (self.strict_close_notify or !self.post_hs.isIdle()) {
                         self.state.store(.failed, .release);
                         return error.TlsConnectionTruncated;
                     }
@@ -340,27 +352,6 @@ pub const Connection = struct {
         if (hdr.length > wire.max_ciphertext_len) {
             return self.failRead(error.TlsRecordOverflow);
         }
-        if (self.read_cipher.isTls13() and hdr.content_type == .alert and hdr.length == 2) {
-            // Unencrypted fatal alert from peer (e.g., if peer failed to decrypt our record).
-            const raw = self.input.take(2) catch |err| switch (err) {
-                error.EndOfStream => {
-                    self.state.store(.failed, .release);
-                    return error.TlsConnectionTruncated;
-                },
-                error.ReadFailed => {
-                    self.state.store(.failed, .release);
-                    return error.ReadFailed;
-                },
-            };
-            const alert = wire.Alert.fromBytes(raw[0..2].*);
-            self.peer_alert = alert;
-            if (alert.description == .close_notify) {
-                self.markPeerClosed();
-                return null;
-            }
-            self.state.store(.failed, .release);
-            return alert.description.toError();
-        }
 
         const payload = self.input.take(hdr.length) catch |err| switch (err) {
             error.EndOfStream => {
@@ -384,45 +375,47 @@ pub const Connection = struct {
         if (data.len == 0) return self.failRead(error.TlsUnexpectedMessage);
         var pos: usize = 0;
         while (pos < data.len) {
-            // Finish any partially-read post-handshake message body.
-            if (self.post_hs_remaining > 0) {
-                const take = @min(self.post_hs_remaining, data.len - pos);
-                if (self.post_hs_type == .key_update) {
-                    self.post_hs_ku_byte = data[pos];
-                }
-                pos += take;
-                self.post_hs_remaining -= take;
-                if (self.post_hs_remaining == 0 and self.post_hs_type == .key_update) {
+            switch (self.post_hs) {
+                .skip_ticket => |*rem| {
+                    const take = @min(rem.*, data.len - pos);
+                    pos += take;
+                    rem.* -= take;
+                    if (rem.* == 0) self.post_hs = .idle;
+                },
+                .key_update_body => {
+                    const request_update = data[pos];
+                    pos += 1;
+                    self.post_hs = .idle;
                     // RFC 8446 §4.6.3: KeyUpdate must end the record before switching keys.
                     if (pos != data.len) return self.failRead(error.TlsUnexpectedMessage);
-                    try self.applyPeerKeyUpdate(self.post_hs_ku_byte);
-                }
-                continue;
-            }
-
-            // Fill 4-byte handshake header.
-            while (self.post_hs_hdr_len < 4 and pos < data.len) {
-                self.post_hs_hdr[self.post_hs_hdr_len] = data[pos];
-                self.post_hs_hdr_len += 1;
-                pos += 1;
-            }
-            if (self.post_hs_hdr_len < 4) return;
-
-            const hs_type: wire.HandshakeType = @fromBackingInt(self.post_hs_hdr[0]);
-            const hs_len: usize = mem.readInt(u24, self.post_hs_hdr[1..4], .big);
-            self.post_hs_hdr_len = 0;
-            self.post_hs_type = hs_type;
-            self.post_hs_remaining = hs_len;
-
-            switch (hs_type) {
-                .new_session_ticket => {
-                    // RFC 8446 §4.6.1: only servers send NewSessionTicket.
-                    if (self.side != .client or hs_len == 0) return self.failRead(error.TlsUnexpectedMessage);
+                    try self.applyPeerKeyUpdate(request_update);
                 },
-                .key_update => {
-                    if (hs_len != 1) return self.failRead(error.TlsDecodeError);
+                .idle => {
+                    self.post_hs = .{ .header = .{} };
                 },
-                else => return self.failRead(error.TlsUnexpectedMessage),
+                .header => |*hdr| {
+                    while (hdr.len < 4 and pos < data.len) {
+                        hdr.buf[hdr.len] = data[pos];
+                        hdr.len += 1;
+                        pos += 1;
+                    }
+                    if (hdr.len < 4) return;
+
+                    const hs_type: wire.HandshakeType = @fromBackingInt(hdr.buf[0]);
+                    const hs_len: usize = mem.readInt(u24, hdr.buf[1..4], .big);
+                    switch (hs_type) {
+                        .new_session_ticket => {
+                            // RFC 8446 §4.6.1: server-only; minimum body is 14 bytes.
+                            if (self.side != .client or hs_len < 14) return self.failRead(error.TlsUnexpectedMessage);
+                            self.post_hs = .{ .skip_ticket = hs_len };
+                        },
+                        .key_update => {
+                            if (hs_len != 1) return self.failRead(error.TlsDecodeError);
+                            self.post_hs = .key_update_body;
+                        },
+                        else => return self.failRead(error.TlsUnexpectedMessage),
+                    }
+                },
             }
         }
     }
@@ -500,10 +493,6 @@ pub const Connection = struct {
         return error.WriteFailed;
     }
 
-    // -------------------------------------------------------------------------
-    // Standard Zig 0.17 `std.Io.Reader` and `std.Io.Writer` adapters
-    // -------------------------------------------------------------------------
-
     pub const Reader = struct {
         conn: *Connection,
         err: ?ReadError = null,
@@ -515,7 +504,6 @@ pub const Connection = struct {
                 .interface = .{
                     .vtable = &.{
                         .stream = stream,
-                        .readVec = readVec,
                     },
                     .buffer = buffer,
                     .seek = 0,
@@ -538,35 +526,6 @@ pub const Connection = struct {
             if (n == 0) return error.EndOfStream;
             io_w.advance(n);
             return n;
-        }
-
-        fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
-            const self: *Reader = @alignCast(@fieldParentPtr("interface", io_r));
-            var total: usize = 0;
-            for (data) |buf| {
-                if (buf.len == 0) continue;
-                const n = self.conn.read(buf) catch |err| {
-                    self.err = err;
-                    return error.ReadFailed;
-                };
-                if (n == 0) {
-                    if (total == 0) return error.EndOfStream;
-                    return total;
-                }
-                total += n;
-                if (n < buf.len) return total;
-            }
-            if (total == 0 and io_r.buffer.len > 0) {
-                const n = self.conn.read(io_r.buffer) catch |err| {
-                    self.err = err;
-                    return error.ReadFailed;
-                };
-                if (n == 0) return error.EndOfStream;
-                io_r.seek = 0;
-                io_r.end = n;
-                return 0;
-            }
-            return total;
         }
     };
 
@@ -659,12 +618,12 @@ test "Connection full-duplex round-trip, KeyUpdate, close_notify, and std.Io ada
     var s_in = Io.Reader.fixed(&s_in_dummy);
     s_in.end = 0;
 
-    const info: HandshakeInfo = .{
+    var info: HandshakeInfo = .{
         .version = .tls_1_3,
         .cipher_suite = suite,
         .named_group = .x25519,
-        .alpn_protocol = "h2",
     };
+    info.setAlpn("h2");
 
     var client = Connection.init(
         &c_in,
@@ -689,6 +648,9 @@ test "Connection full-duplex round-trip, KeyUpdate, close_notify, and std.Io ada
     defer server.deinit();
 
     try std.testing.expectEqualStrings("h2", client.alpnProtocol().?);
+    // Copying HandshakeInfo by value preserves ALPN safely.
+    const copied_info = client.info;
+    try std.testing.expectEqualStrings("h2", copied_info.alpnProtocol().?);
 
     // Client writes via std.Io.Writer + KeyUpdate + close_notify.
     var w_buf: [256]u8 = undefined;
@@ -698,6 +660,8 @@ test "Connection full-duplex round-trip, KeyUpdate, close_notify, and std.Io ada
     try client.sendKeyUpdate(true);
     try client.writeAll("after key update");
     try client.close();
+    try client.close(); // idempotent
+    try std.testing.expectError(error.TlsConnectionClosed, client.writeAll("after close"));
 
     // Feed client ciphertext into server reader.
     const wire_bytes = c_out.buffered();
@@ -726,4 +690,226 @@ test "Connection full-duplex round-trip, KeyUpdate, close_notify, and std.Io ada
     const n2 = try client.read(&got);
     try std.testing.expectEqualStrings("pong after update", got[0..n2]);
     try std.testing.expectEqual(@as(usize, 0), try client.read(&got));
+}
+
+test "Connection.Reader preserves buffered bytes across multi-record takeDelimiter" {
+    const suite = wire.CipherSuite.TLS_AES_128_GCM_SHA256;
+    const secret = crypto.Transcript.emptyHash(.sha256);
+
+    var wire_buf: [output_buffer_len]u8 = undefined;
+    var c_out = Io.Writer.fixed(&wire_buf);
+    var dummy_in: [input_buffer_len]u8 = undefined;
+    var dummy_r = Io.Reader.fixed(&dummy_in);
+    dummy_r.end = 0;
+
+    const info: HandshakeInfo = .{ .version = .tls_1_3, .cipher_suite = suite, .named_group = .x25519 };
+    var sender = Connection.init(
+        &dummy_r,
+        &c_out,
+        crypto.TrafficCipher.fromTls13Secret(suite, secret),
+        crypto.TrafficCipher.fromTls13Secret(suite, secret),
+        info,
+        .client,
+        false,
+    );
+    defer sender.deinit();
+
+    // Emit two separate TLS records splitting a single newline-delimited line.
+    try sender.writeAll("hello ");
+    try sender.writeAll("world\nsecond\n");
+    try sender.close();
+
+    var recv_in_buf: [input_buffer_len]u8 = undefined;
+    const sent = c_out.buffered();
+    @memcpy(recv_in_buf[0..sent.len], sent);
+    var recv_in = Io.Reader.fixed(&recv_in_buf);
+    recv_in.end = sent.len;
+    var recv_out_buf: [output_buffer_len]u8 = undefined;
+    var recv_out = Io.Writer.fixed(&recv_out_buf);
+
+    var receiver = Connection.init(
+        &recv_in,
+        &recv_out,
+        crypto.TrafficCipher.fromTls13Secret(suite, secret),
+        crypto.TrafficCipher.fromTls13Secret(suite, secret),
+        info,
+        .server,
+        true,
+    );
+    defer receiver.deinit();
+
+    var r_buf: [64]u8 = undefined;
+    var tr = receiver.reader(&r_buf);
+    const line1 = (try tr.interface.takeDelimiter('\n')).?;
+    try std.testing.expectEqualStrings("hello world", line1);
+    const line2 = (try tr.interface.takeDelimiter('\n')).?;
+    try std.testing.expectEqualStrings("second", line2);
+    try std.testing.expectEqual(@as(?[]u8, null), try tr.interface.takeDelimiter('\n'));
+}
+
+test "Connection rejects plaintext close_notify injection, interleaved post-HS, and TLS 1.2 HelloRequest" {
+    const suite = wire.CipherSuite.TLS_AES_128_GCM_SHA256;
+    const secret = crypto.Transcript.emptyHash(.sha256);
+    const info: HandshakeInfo = .{ .version = .tls_1_3, .cipher_suite = suite, .named_group = .x25519 };
+
+    var out_buf: [output_buffer_len]u8 = undefined;
+    var out_w = Io.Writer.fixed(&out_buf);
+
+    // 1. Plaintext close_notify alert injected on established TLS 1.3 connection must fail.
+    {
+        var in_buf: [input_buffer_len]u8 = undefined;
+        const fake_alert = [_]u8{
+            @backingInt(wire.ContentType.alert),
+            0x03,
+            0x03,
+            0x00,
+            0x02,
+            @backingInt(wire.Alert.Level.warning),
+            @backingInt(wire.Alert.Description.close_notify),
+        };
+        @memcpy(in_buf[0..fake_alert.len], &fake_alert);
+        var in_r = Io.Reader.fixed(&in_buf);
+        in_r.end = fake_alert.len;
+
+        var conn = Connection.init(
+            &in_r,
+            &out_w,
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            info,
+            .client,
+            true,
+        );
+        defer conn.deinit();
+        try std.testing.expectError(error.TlsUnexpectedMessage, conn.next());
+    }
+
+    // 2. Fragmented NewSessionTicket followed by interleaved application_data must fail (RFC 8446 §5.1).
+    {
+        var enc_cipher = crypto.TrafficCipher.fromTls13Secret(suite, secret);
+        defer enc_cipher.deinit();
+
+        var in_buf: [input_buffer_len]u8 = undefined;
+        var pos: usize = 0;
+        // Start of a 20-byte NewSessionTicket, only sending 6 bytes of it.
+        const nst_frag = [_]u8{ @backingInt(wire.HandshakeType.new_session_ticket), 0, 0, 20, 0, 1 };
+        pos += enc_cipher.encryptRecord(0, .handshake, &nst_frag, in_buf[pos..]);
+        pos += enc_cipher.encryptRecord(1, .application_data, "interleaved", in_buf[pos..]);
+
+        var in_r = Io.Reader.fixed(&in_buf);
+        in_r.end = pos;
+
+        var conn = Connection.init(
+            &in_r,
+            &out_w,
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            info,
+            .client,
+            false,
+        );
+        defer conn.deinit();
+        try std.testing.expectError(error.TlsUnexpectedMessage, conn.next());
+    }
+
+    // 3. Complete fragmented NewSessionTicket followed by app data succeeds on client, rejected on server.
+    {
+        var enc_cipher = crypto.TrafficCipher.fromTls13Secret(suite, secret);
+        defer enc_cipher.deinit();
+
+        var in_buf: [input_buffer_len]u8 = undefined;
+        var pos: usize = 0;
+        const nst_part1 = [_]u8{ @backingInt(wire.HandshakeType.new_session_ticket), 0, 0, 14, 1, 2, 3, 4 };
+        const nst_part2 = [_]u8{ 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
+        pos += enc_cipher.encryptRecord(0, .handshake, &nst_part1, in_buf[pos..]);
+        pos += enc_cipher.encryptRecord(1, .handshake, &nst_part2, in_buf[pos..]);
+        pos += enc_cipher.encryptRecord(2, .application_data, "ok", in_buf[pos..]);
+
+        var in_r = Io.Reader.fixed(&in_buf);
+        in_r.end = pos;
+        var cli = Connection.init(
+            &in_r,
+            &out_w,
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            info,
+            .client,
+            false,
+        );
+        defer cli.deinit();
+        try std.testing.expectEqualStrings("ok", (try cli.next()).?);
+
+        // Same NST sent to a server must fail.
+        var pos2: usize = 0;
+        pos2 += enc_cipher.encryptRecord(0, .handshake, &nst_part1, in_buf[pos2..]);
+        var in_r2 = Io.Reader.fixed(&in_buf);
+        in_r2.end = pos2;
+        var srv = Connection.init(
+            &in_r2,
+            &out_w,
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            info,
+            .server,
+            false,
+        );
+        defer srv.deinit();
+        try std.testing.expectError(error.TlsUnexpectedMessage, srv.next());
+    }
+
+    // 4. TLS 1.2 post-handshake HelloRequest rejected.
+    {
+        const master: [48]u8 = @splat(0x33);
+        const cr: [32]u8 = @splat(0x11);
+        const sr: [32]u8 = @splat(0x22);
+        var pair = crypto.TrafficCipher.fromTls12Master(.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, &master, &cr, &sr);
+        defer pair.client_write.deinit();
+        defer pair.server_write.deinit();
+
+        var in_buf: [input_buffer_len]u8 = undefined;
+        const hello_req = [_]u8{ @backingInt(wire.HandshakeType.hello_request), 0, 0, 0 };
+        const n = pair.server_write.encryptRecord(0, .handshake, &hello_req, &in_buf);
+        var in_r = Io.Reader.fixed(&in_buf);
+        in_r.end = n;
+
+        const info12: HandshakeInfo = .{
+            .version = .tls_1_2,
+            .cipher_suite = .TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            .named_group = .x25519,
+        };
+        var conn = Connection.init(&in_r, &out_w, pair.server_write, pair.client_write, info12, .client, false);
+        defer conn.deinit();
+        try std.testing.expectError(error.TlsUnexpectedMessage, conn.next());
+    }
+
+    // 5. strict_close_notify distinguishes clean EOF from truncated EOF.
+    {
+        var in_buf: [input_buffer_len]u8 = undefined;
+        var in_r = Io.Reader.fixed(&in_buf);
+        in_r.end = 0;
+
+        var strict_conn = Connection.init(
+            &in_r,
+            &out_w,
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            info,
+            .client,
+            true,
+        );
+        defer strict_conn.deinit();
+        try std.testing.expectError(error.TlsConnectionTruncated, strict_conn.next());
+
+        var lenient_conn = Connection.init(
+            &in_r,
+            &out_w,
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            crypto.TrafficCipher.fromTls13Secret(suite, secret),
+            info,
+            .client,
+            false,
+        );
+        defer lenient_conn.deinit();
+        try std.testing.expectEqual(@as(?[]const u8, null), try lenient_conn.next());
+    }
 }

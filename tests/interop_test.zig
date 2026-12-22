@@ -9,8 +9,8 @@
 //!   Extended Master Secret, empty CertificateRequest, ECDSA P-256 mTLS, 64 KiB stream).
 //! - Go Client -> Our Server: TLS 1.3 (ECDSA P-256/P-384/Ed25519 server certs, SNI, ALPN, HRR,
 //!   empty CertificateRequest, mTLS with P-256, Ed25519, and RSA-2048 client certs!).
-//! - Our Client -> OpenSSL 4.1.1 s_server: TLS 1.3 (RSA-2048 + -verify empty cert) & TLS 1.2 (RSA-2048 + -verify empty cert).
-//! - OpenSSL 4.1.1 s_client -> Our Server: TLS 1.3 (ECDSA P-256 + ALPN + mTLS RSA-2048 client cert).
+//! - Our Client -> OpenSSL s_server: TLS 1.3 (RSA-2048 + -verify empty cert) & TLS 1.2 (RSA-2048 + -verify empty cert).
+//! - OpenSSL s_client -> Our Server: TLS 1.3 (ECDSA P-256 + ALPN + mTLS RSA-2048 client cert).
 
 const std = @import("std");
 const Io = std.Io;
@@ -410,6 +410,7 @@ test "Interop: Our Client <-> Go crypto/tls Server (TLS 1.3 full matrix)" {
             true,
         );
         try testing.expectEqual(tls.Version.tls_1_3, info.version);
+        try testing.expectEqualStrings("h2", info.alpnProtocol().?);
     }
 
     // 2. HelloRetryRequest (Go server forces P-256 while our client shares X25519MLKEM768 + X25519).
@@ -506,6 +507,7 @@ test "Interop: Our Client <-> Go crypto/tls Server (TLS 1.2 all 6 ECDHE-AEAD sui
         .{ .flag = "-suite=ECDHE_ECDSA_AES128", .cert = "srv_p256.crt", .key = "srv_p256.key", .expected = .TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 },
         .{ .flag = "-suite=ECDHE_ECDSA_AES256", .cert = "srv_p256.crt", .key = "srv_p256.key", .expected = .TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 },
         .{ .flag = "-suite=ECDHE_ECDSA_CHACHA20", .cert = "srv_p256.crt", .key = "srv_p256.key", .expected = .TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 },
+        .{ .flag = "-suite=ECDHE_ECDSA_AES128", .cert = "srv_ed25519.crt", .key = "srv_ed25519.key", .expected = .TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 },
     };
 
     for (suites) |s| {
@@ -597,6 +599,7 @@ test "Interop: Go crypto/tls Client <-> Our TLS 1.3 Server (P-256/P-384/Ed25519 
         srv_pair: *const tls.CertKeyPair,
         sni: []const u8,
         srv_groups: []const tls.NamedGroup,
+        cli_curves: ?[]const u8 = null,
         client_auth: tls.ClientAuth,
         cli_cert: ?[]const u8,
         cli_key: ?[]const u8,
@@ -604,11 +607,11 @@ test "Interop: Go crypto/tls Client <-> Our TLS 1.3 Server (P-256/P-384/Ed25519 
         expect_hrr: bool,
     }{
         .{ .srv_pair = &srv_p256, .sni = "localhost", .srv_groups = tls.NamedGroup.default_server, .client_auth = .none, .cli_cert = null, .cli_key = null, .expect_auth = false, .expect_hrr = false },
-        .{ .srv_pair = &srv_p384, .sni = "p384.example.test", .srv_groups = &.{.secp384r1}, .client_auth = .none, .cli_cert = null, .cli_key = null, .expect_auth = false, .expect_hrr = true },
+        // Go orders X25519 ahead of P-256 across all Go versions -> CH1 shares X25519, server forces HRR to P-256.
+        .{ .srv_pair = &srv_p384, .sni = "p384.example.test", .srv_groups = &.{.secp256r1}, .cli_curves = "X25519,P256", .client_auth = .none, .cli_cert = null, .cli_key = null, .expect_auth = false, .expect_hrr = true },
         .{ .srv_pair = &srv_ed, .sni = "ed25519.example.test", .srv_groups = tls.NamedGroup.default_server, .client_auth = .{ .request = &store }, .cli_cert = null, .cli_key = null, .expect_auth = false, .expect_hrr = false },
         .{ .srv_pair = &srv_p256, .sni = "localhost", .srv_groups = tls.NamedGroup.default_server, .client_auth = .{ .require = &store }, .cli_cert = "cli_p256.crt", .cli_key = "cli_p256.key", .expect_auth = true, .expect_hrr = false },
         .{ .srv_pair = &srv_p256, .sni = "localhost", .srv_groups = tls.NamedGroup.default_server, .client_auth = .{ .require = &store }, .cli_cert = "cli_ed25519.crt", .cli_key = "cli_ed25519.key", .expect_auth = true, .expect_hrr = false },
-        // Verifies our server authenticates an RSA-2048 mTLS client!
         .{ .srv_pair = &srv_p256, .sni = "localhost", .srv_groups = tls.NamedGroup.default_server, .client_auth = .{ .require = &store }, .cli_cert = "cli_rsa.crt", .cli_key = "cli_rsa.key", .expect_auth = true, .expect_hrr = false },
     };
 
@@ -673,6 +676,13 @@ test "Interop: Go crypto/tls Client <-> Our TLS 1.3 Server (P-256/P-384/Ed25519 
 
         try argv.appendSlice(gpa, &.{ fx.go_bin, "-mode=client", addr_arg, "-ver=1.3", ca_arg, sni_arg, "-alpn=h2" });
 
+        var curves_arg: ?[]u8 = null;
+        defer if (curves_arg) |a| gpa.free(a);
+        if (c.cli_curves) |cc| {
+            curves_arg = try gpa.print("-curves={s}", .{cc});
+            try argv.append(gpa, curves_arg.?);
+        }
+
         var cli_cert_arg: ?[]u8 = null;
         defer if (cli_cert_arg) |a| gpa.free(a);
         var cli_key_arg: ?[]u8 = null;
@@ -701,7 +711,7 @@ test "Interop: Go crypto/tls Client <-> Our TLS 1.3 Server (P-256/P-384/Ed25519 
     }
 }
 
-test "Interop: OpenSSL 4.1.1 s_client <-> Our TLS 1.3 Server (ECDSA P-256 + ALPN + RSA-2048 mTLS)" {
+test "Interop: OpenSSL s_client <-> Our TLS 1.3 Server (ECDSA P-256 + ALPN + RSA-2048 mTLS)" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -804,7 +814,7 @@ test "Interop: OpenSSL 4.1.1 s_client <-> Our TLS 1.3 Server (ECDSA P-256 + ALPN
     try testing.expect(srv_ctx.info.peer_authenticated);
 }
 
-test "Interop: Our Client <-> OpenSSL 4.1.1 s_server (TLS 1.3 & TLS 1.2 + -verify MySQL pattern)" {
+test "Interop: Our Client <-> OpenSSL s_server (TLS 1.3 & TLS 1.2 + -verify MySQL pattern)" {
     const gpa = testing.allocator;
     const io = testing.io;
 

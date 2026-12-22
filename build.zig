@@ -71,7 +71,7 @@ pub fn build(b: *std.Build) void {
 
     const fmt_step = b.step("fmt", "Check source formatting");
     const fmt = b.addFmt(.{
-        .paths = b.pathList(&.{ "build.zig", "src", "tests" }),
+        .paths = b.pathList(&.{ "build.zig", "build.zig.zon", "src", "tests" }),
         .check = true,
     });
     fmt_step.dependOn(&fmt.step);

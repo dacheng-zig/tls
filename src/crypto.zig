@@ -1,9 +1,6 @@
-//! Thin cryptographic layer built strictly on Zig `std.crypto`.
-//!
-//! Zero hand-rolled cryptographic primitives: AEAD, HKDF, HMAC, SHA-2, X25519,
-//! P-256, P-384, and ML-KEM-768 all delegate directly to `std.crypto`.
-//! Supports in-place record encryption/decryption and dual-half independent
-//! traffic ciphers for lock-free concurrent reader/writer fibers.
+//! TLS cryptographic primitives built on Zig `std.crypto`:
+//! transcript hashing, TLS 1.3 key schedule, TLS 1.2 PRF, in-place AEAD
+//! traffic ciphers, and ephemeral key exchange (X25519MLKEM768/X25519/P-256/P-384).
 
 const std = @import("std");
 const crypto = std.crypto;
@@ -221,6 +218,9 @@ pub fn deriveSecret(
 pub const KeySchedule = struct {
     algo: wire.HashAlgo,
     secret: HashBuf,
+    stage: Stage = .early,
+
+    pub const Stage = enum { early, handshake, master };
 
     pub fn init(algo: wire.HashAlgo) KeySchedule {
         const zeros: [wire.HashAlgo.max_digest_len]u8 = @splat(0);
@@ -245,32 +245,36 @@ pub const KeySchedule = struct {
         }
     };
 
-    /// Advances from Early Secret -> Handshake Secret and derives
-    /// `c hs traffic` and `s hs traffic` using `Transcript-Hash(ClientHello..ServerHello)`.
+    /// Advances Early Secret -> Handshake Secret and derives `c/s hs traffic`.
     pub fn deriveHandshakeTraffic(
         self: *KeySchedule,
         shared_secret: []const u8,
         hello_hash: HashBuf,
     ) TrafficSecrets {
+        std.debug.assert(self.stage == .early);
         const empty = Transcript.emptyHash(self.algo);
-        const derived = deriveSecret(self.algo, self.secret.slice(), "derived", empty.slice());
+        var derived = deriveSecret(self.algo, self.secret.slice(), "derived", empty.slice());
+        defer derived.zero();
         self.secret = hkdfExtract(self.algo, derived.slice(), shared_secret);
+        self.stage = .handshake;
         return .{
             .client = deriveSecret(self.algo, self.secret.slice(), "c hs traffic", hello_hash.slice()),
             .server = deriveSecret(self.algo, self.secret.slice(), "s hs traffic", hello_hash.slice()),
         };
     }
 
-    /// Advances from Handshake Secret -> Master Secret and derives
-    /// `c ap traffic` and `s ap traffic` using `Transcript-Hash(ClientHello..Server Finished)`.
+    /// Advances Handshake Secret -> Master Secret and derives `c/s ap traffic`.
     pub fn deriveAppTraffic(
         self: *KeySchedule,
         server_finished_hash: HashBuf,
     ) TrafficSecrets {
+        std.debug.assert(self.stage == .handshake);
         const empty = Transcript.emptyHash(self.algo);
         const zeros: [wire.HashAlgo.max_digest_len]u8 = @splat(0);
-        const derived = deriveSecret(self.algo, self.secret.slice(), "derived", empty.slice());
+        var derived = deriveSecret(self.algo, self.secret.slice(), "derived", empty.slice());
+        defer derived.zero();
         self.secret = hkdfExtract(self.algo, derived.slice(), zeros[0..self.algo.digestLen()]);
+        self.stage = .master;
         return .{
             .client = deriveSecret(self.algo, self.secret.slice(), "c ap traffic", server_finished_hash.slice()),
             .server = deriveSecret(self.algo, self.secret.slice(), "s ap traffic", server_finished_hash.slice()),
@@ -326,9 +330,11 @@ fn tls12PrfImpl(
         mac.final(&a);
     }
 
+    var block: [Hmac.mac_length]u8 = undefined;
+    defer crypto.secureZero(u8, &block);
+
     var written: usize = 0;
     while (written < out.len) {
-        var block: [Hmac.mac_length]u8 = undefined;
         var mac = Hmac.init(secret);
         mac.update(&a);
         mac.update(label);
@@ -486,26 +492,19 @@ pub const TrafficCipher = union(enum) {
     /// RFC 8446 §7.2: Rotates TLS 1.3 traffic secret, key, and IV in place.
     pub fn updateTls13Key(self: *TrafficCipher) void {
         switch (self.*) {
-            .tls13_aes128_gcm => |*s| {
-                const next = KeySchedule.nextTrafficSecret(.sha256, &s.secret);
-                s.secret = next.buf[0..32].*;
-                hkdfExpandLabel(.sha256, &s.secret, "key", "", &s.key);
-                hkdfExpandLabel(.sha256, &s.secret, "iv", "", &s.iv);
-            },
-            .tls13_aes256_gcm => |*s| {
-                const next = KeySchedule.nextTrafficSecret(.sha384, &s.secret);
-                s.secret = next.buf[0..48].*;
-                hkdfExpandLabel(.sha384, &s.secret, "key", "", &s.key);
-                hkdfExpandLabel(.sha384, &s.secret, "iv", "", &s.iv);
-            },
-            .tls13_chacha20 => |*s| {
-                const next = KeySchedule.nextTrafficSecret(.sha256, &s.secret);
-                s.secret = next.buf[0..32].*;
-                hkdfExpandLabel(.sha256, &s.secret, "key", "", &s.key);
-                hkdfExpandLabel(.sha256, &s.secret, "iv", "", &s.iv);
-            },
+            .tls13_aes128_gcm => |*s| rotateTls13(.sha256, &s.secret, &s.key, &s.iv),
+            .tls13_aes256_gcm => |*s| rotateTls13(.sha384, &s.secret, &s.key, &s.iv),
+            .tls13_chacha20 => |*s| rotateTls13(.sha256, &s.secret, &s.key, &s.iv),
             .tls12_aes128_gcm, .tls12_aes256_gcm, .tls12_chacha20 => unreachable,
         }
+    }
+
+    fn rotateTls13(algo: wire.HashAlgo, secret: []u8, key: []u8, iv: *[12]u8) void {
+        var next = KeySchedule.nextTrafficSecret(algo, secret);
+        defer next.zero();
+        @memcpy(secret, next.slice());
+        hkdfExpandLabel(algo, secret, "key", "", key);
+        hkdfExpandLabel(algo, secret, "iv", "", iv);
     }
 
     pub fn isTls13(self: TrafficCipher) bool {
@@ -569,77 +568,11 @@ pub const TrafficCipher = union(enum) {
         }
 
         switch (self) {
-            .tls13_aes128_gcm => |s| {
-                const inner_len = plaintext.len + 1;
-                out_record[pt_off + plaintext.len] = @backingInt(content_type);
-                const hdr: wire.RecordHeader = .{
-                    .content_type = .application_data,
-                    .legacy_version = .tls_1_2,
-                    .length = @intCast(inner_len + 16),
-                };
-                out_record[0..5].* = hdr.encode();
-                const ct = out_record[5..][0..inner_len];
-                const tag = out_record[5 + inner_len ..][0..16];
-                Aes128Gcm.encrypt(ct, tag, ct, out_record[0..5], xorNonce(s.iv, seq), s.key);
-            },
-            .tls13_aes256_gcm => |s| {
-                const inner_len = plaintext.len + 1;
-                out_record[pt_off + plaintext.len] = @backingInt(content_type);
-                const hdr: wire.RecordHeader = .{
-                    .content_type = .application_data,
-                    .legacy_version = .tls_1_2,
-                    .length = @intCast(inner_len + 16),
-                };
-                out_record[0..5].* = hdr.encode();
-                const ct = out_record[5..][0..inner_len];
-                const tag = out_record[5 + inner_len ..][0..16];
-                Aes256Gcm.encrypt(ct, tag, ct, out_record[0..5], xorNonce(s.iv, seq), s.key);
-            },
-            .tls13_chacha20 => |s| {
-                const inner_len = plaintext.len + 1;
-                out_record[pt_off + plaintext.len] = @backingInt(content_type);
-                const hdr: wire.RecordHeader = .{
-                    .content_type = .application_data,
-                    .legacy_version = .tls_1_2,
-                    .length = @intCast(inner_len + 16),
-                };
-                out_record[0..5].* = hdr.encode();
-                const ct = out_record[5..][0..inner_len];
-                const tag = out_record[5 + inner_len ..][0..16];
-                ChaCha20Poly1305.encrypt(ct, tag, ct, out_record[0..5], xorNonce(s.iv, seq), s.key);
-            },
-            .tls12_aes128_gcm => |s| {
-                const hdr: wire.RecordHeader = .{
-                    .content_type = content_type,
-                    .legacy_version = .tls_1_2,
-                    .length = @intCast(8 + plaintext.len + 16),
-                };
-                out_record[0..5].* = hdr.encode();
-                var nonce: [12]u8 = undefined;
-                nonce[0..4].* = s.implicit_iv;
-                mem.writeInt(u64, nonce[4..12], seq, .big);
-                out_record[5..13].* = nonce[4..12].*;
-                const aad = tls12Aad(seq, content_type, plaintext.len);
-                const ct = out_record[13..][0..plaintext.len];
-                const tag = out_record[13 + plaintext.len ..][0..16];
-                Aes128Gcm.encrypt(ct, tag, ct, &aad, nonce, s.key);
-            },
-            .tls12_aes256_gcm => |s| {
-                const hdr: wire.RecordHeader = .{
-                    .content_type = content_type,
-                    .legacy_version = .tls_1_2,
-                    .length = @intCast(8 + plaintext.len + 16),
-                };
-                out_record[0..5].* = hdr.encode();
-                var nonce: [12]u8 = undefined;
-                nonce[0..4].* = s.implicit_iv;
-                mem.writeInt(u64, nonce[4..12], seq, .big);
-                out_record[5..13].* = nonce[4..12].*;
-                const aad = tls12Aad(seq, content_type, plaintext.len);
-                const ct = out_record[13..][0..plaintext.len];
-                const tag = out_record[13 + plaintext.len ..][0..16];
-                Aes256Gcm.encrypt(ct, tag, ct, &aad, nonce, s.key);
-            },
+            .tls13_aes128_gcm => |s| encryptTls13(Aes128Gcm, s.key, s.iv, seq, content_type, plaintext.len, out_record),
+            .tls13_aes256_gcm => |s| encryptTls13(Aes256Gcm, s.key, s.iv, seq, content_type, plaintext.len, out_record),
+            .tls13_chacha20 => |s| encryptTls13(ChaCha20Poly1305, s.key, s.iv, seq, content_type, plaintext.len, out_record),
+            .tls12_aes128_gcm => |s| encryptTls12Gcm(Aes128Gcm, s.key, s.implicit_iv, seq, content_type, plaintext.len, out_record),
+            .tls12_aes256_gcm => |s| encryptTls12Gcm(Aes256Gcm, s.key, s.implicit_iv, seq, content_type, plaintext.len, out_record),
             .tls12_chacha20 => |s| {
                 const hdr: wire.RecordHeader = .{
                     .content_type = content_type,
@@ -654,6 +587,53 @@ pub const TrafficCipher = union(enum) {
             },
         }
         return total_len;
+    }
+
+    fn encryptTls13(
+        comptime Aead: type,
+        key: [Aead.key_length]u8,
+        iv: [12]u8,
+        seq: u64,
+        content_type: wire.ContentType,
+        plaintext_len: usize,
+        out_record: []u8,
+    ) void {
+        const inner_len = plaintext_len + 1;
+        out_record[wire.record_header_len + plaintext_len] = @backingInt(content_type);
+        const hdr: wire.RecordHeader = .{
+            .content_type = .application_data,
+            .legacy_version = .tls_1_2,
+            .length = @intCast(inner_len + 16),
+        };
+        out_record[0..5].* = hdr.encode();
+        const ct = out_record[5..][0..inner_len];
+        const tag = out_record[5 + inner_len ..][0..16];
+        Aead.encrypt(ct, tag, ct, out_record[0..5], xorNonce(iv, seq), key);
+    }
+
+    fn encryptTls12Gcm(
+        comptime Aead: type,
+        key: [Aead.key_length]u8,
+        implicit_iv: [4]u8,
+        seq: u64,
+        content_type: wire.ContentType,
+        plaintext_len: usize,
+        out_record: []u8,
+    ) void {
+        const hdr: wire.RecordHeader = .{
+            .content_type = content_type,
+            .legacy_version = .tls_1_2,
+            .length = @intCast(8 + plaintext_len + 16),
+        };
+        out_record[0..5].* = hdr.encode();
+        var nonce: [12]u8 = undefined;
+        nonce[0..4].* = implicit_iv;
+        mem.writeInt(u64, nonce[4..12], seq, .big);
+        out_record[5..13].* = nonce[4..12].*;
+        const aad = tls12Aad(seq, content_type, plaintext_len);
+        const ct = out_record[13..][0..plaintext_len];
+        const tag = out_record[13 + plaintext_len ..][0..16];
+        Aead.encrypt(ct, tag, ct, &aad, nonce, key);
     }
 
     pub const DecryptError = error{
@@ -867,6 +847,7 @@ pub const ClientKeyExchange = struct {
     fn ensureP256(self: *ClientKeyExchange, rng: std.Random) !P256KeyPair {
         if (self.p256) |kp| return kp;
         var secret: [32]u8 = undefined;
+        defer crypto.secureZero(u8, &secret);
         while (true) {
             rng.bytes(&secret);
             const pt = P256.basePoint.mul(secret, .big) catch continue;
@@ -879,6 +860,7 @@ pub const ClientKeyExchange = struct {
     fn ensureP384(self: *ClientKeyExchange, rng: std.Random) !P384KeyPair {
         if (self.p384) |kp| return kp;
         var secret: [48]u8 = undefined;
+        defer crypto.secureZero(u8, &secret);
         while (true) {
             rng.bytes(&secret);
             const pt = P384.basePoint.mul(secret, .big) catch continue;
@@ -962,14 +944,16 @@ pub fn serverKeyExchange(
             var encaps_seed: [MLKem768.encaps_seed_length]u8 = undefined;
             defer crypto.secureZero(u8, &encaps_seed);
             rng.bytes(&encaps_seed);
-            const encap = ml_pk.encapsDeterministic(&encaps_seed);
+            var encap = ml_pk.encapsDeterministic(&encaps_seed);
+            defer crypto.secureZero(u8, &encap.shared_secret);
 
             var x_seed: [X25519.seed_length]u8 = undefined;
             defer crypto.secureZero(u8, &x_seed);
             rng.bytes(&x_seed);
             var x_kp = X25519.KeyPair.generateDeterministic(x_seed);
             defer crypto.secureZero(u8, mem.asBytes(&x_kp));
-            const x_ss = X25519.scalarmult(x_kp.secret_key, client_share[pk_len..][0..32].*) catch return error.TlsIllegalParameter;
+            var x_ss = X25519.scalarmult(x_kp.secret_key, client_share[pk_len..][0..32].*) catch return error.TlsIllegalParameter;
+            defer crypto.secureZero(u8, &x_ss);
 
             const ct_len = MLKem768.ciphertext_length; // 1088
             @memcpy(share.buf[0..ct_len], &encap.ciphertext);
@@ -1049,4 +1033,113 @@ test "TrafficCipher in-place encrypt/decrypt round-trip and tamper rejection" {
             dec_cipher.decryptRecordInPlace(1, hdr3, rec[0..5].*, rec[5..total3]),
         );
     }
+}
+
+test "TrafficCipher TLS 1.2 AEAD suites round-trip and tamper/sequence rejection" {
+    const suites = [_]wire.CipherSuite{
+        .TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        .TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        .TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    };
+    const master: [48]u8 = @splat(0x42);
+    const c_rand: [32]u8 = @splat(0x11);
+    const s_rand: [32]u8 = @splat(0x22);
+    const msg = "tls 1.2 in-place aead";
+
+    for (suites) |suite| {
+        var pair = TrafficCipher.fromTls12Master(suite, &master, &c_rand, &s_rand);
+        defer pair.client_write.deinit();
+        defer pair.server_write.deinit();
+
+        var rec: [128]u8 = undefined;
+        const off = pair.client_write.plaintextOffset();
+        @memcpy(rec[off..][0..msg.len], msg);
+        const total = pair.client_write.encryptRecord(7, .application_data, rec[off..][0..msg.len], &rec);
+
+        const hdr_bytes = rec[0..5].*;
+        const hdr = wire.RecordHeader.parse(hdr_bytes);
+        const res = try pair.client_write.decryptRecordInPlace(7, hdr, hdr_bytes, rec[5..total]);
+        try std.testing.expectEqual(wire.ContentType.application_data, res.content_type);
+        try std.testing.expectEqualStrings(msg, res.plaintext);
+
+        // Wrong sequence number fails AAD verification.
+        const total2 = pair.client_write.encryptRecord(8, .application_data, msg, &rec);
+        try std.testing.expectError(
+            error.TlsBadRecordMac,
+            pair.client_write.decryptRecordInPlace(9, wire.RecordHeader.parse(rec[0..5].*), rec[0..5].*, rec[5..total2]),
+        );
+    }
+}
+
+test "TrafficCipher TLS 1.3 zero padding and all-zero inner plaintext rejection" {
+    const secret = Transcript.emptyHash(.sha256);
+    var cipher = TrafficCipher.fromTls13Secret(.TLS_AES_128_GCM_SHA256, secret);
+    defer cipher.deinit();
+
+    // Manually build a TLS 1.3 record with trailing zero padding after inner content type.
+    const s = cipher.tls13_aes128_gcm;
+    var rec: [64]u8 = undefined;
+    const inner = "hi\x17\x00\x00\x00"; // "hi" + application_data (0x17) + 3 padding zeros
+    const hdr: wire.RecordHeader = .{
+        .content_type = .application_data,
+        .legacy_version = .tls_1_2,
+        .length = inner.len + 16,
+    };
+    rec[0..5].* = hdr.encode();
+    @memcpy(rec[5..][0..inner.len], inner);
+    Aes128Gcm.encrypt(rec[5..][0..inner.len], rec[5 + inner.len ..][0..16], rec[5..][0..inner.len], rec[0..5], TrafficCipher.xorNonce(s.iv, 0), s.key);
+
+    const dec = try cipher.decryptRecordInPlace(0, hdr, rec[0..5].*, rec[5 .. 5 + inner.len + 16]);
+    try std.testing.expectEqual(wire.ContentType.application_data, dec.content_type);
+    try std.testing.expectEqualStrings("hi", dec.plaintext);
+
+    // All-zero inner plaintext (missing content type) must fail with TlsUnexpectedMessage.
+    const all_zero = "\x00\x00\x00\x00";
+    const hdr2: wire.RecordHeader = .{
+        .content_type = .application_data,
+        .legacy_version = .tls_1_2,
+        .length = all_zero.len + 16,
+    };
+    rec[0..5].* = hdr2.encode();
+    @memcpy(rec[5..][0..all_zero.len], all_zero);
+    Aes128Gcm.encrypt(rec[5..][0..all_zero.len], rec[5 + all_zero.len ..][0..16], rec[5..][0..all_zero.len], rec[0..5], TrafficCipher.xorNonce(s.iv, 1), s.key);
+
+    try std.testing.expectError(
+        error.TlsUnexpectedMessage,
+        cipher.decryptRecordInPlace(1, hdr2, rec[0..5].*, rec[5 .. 5 + all_zero.len + 16]),
+    );
+}
+
+test "KeyExchange rejects malformed and low-order peer shares" {
+    var prng = std.Random.DefaultPrng.init(0x55aa);
+    const rng = prng.random();
+
+    var client: ClientKeyExchange = .{};
+    defer client.deinit();
+    _ = try client.publicKey(.x25519, rng);
+    _ = try client.publicKey(.secp256r1, rng);
+
+    // Wrong length and all-zero X25519 low-order point.
+    try std.testing.expectError(error.TlsIllegalParameter, client.deriveShared(.x25519, "short"));
+    const zeros: [32]u8 = @splat(0);
+    try std.testing.expectError(error.TlsIllegalParameter, client.deriveShared(.x25519, &zeros));
+    try std.testing.expectError(error.TlsIllegalParameter, serverKeyExchange(.x25519, &zeros, rng));
+
+    // Invalid SEC1 prefix for P-256.
+    var bad_p256: [65]u8 = @splat(0);
+    bad_p256[0] = 0x02;
+    try std.testing.expectError(error.TlsIllegalParameter, client.deriveShared(.secp256r1, &bad_p256));
+}
+
+test "Transcript replaceWithMessageHash matches RFC 8446 §4.4.1" {
+    var t = Transcript.init();
+    t.update("client_hello_1");
+    const ch1_hash = t.peek(.sha256);
+
+    t.replaceWithMessageHash(.sha256);
+    var expected = Transcript.init();
+    expected.update(&.{ @backingInt(wire.HandshakeType.message_hash), 0, 0, 32 });
+    expected.update(ch1_hash.slice());
+
+    try std.testing.expectEqualSlices(u8, expected.peek(.sha256).slice(), t.peek(.sha256).slice());
 }

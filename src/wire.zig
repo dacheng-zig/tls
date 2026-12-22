@@ -1,7 +1,5 @@
 //! Stateless TLS 1.3 / 1.2 wire types, constants, and bounds-checked codecs.
-//!
-//! Zero I/O and zero heap allocations: every decode operation checks exact slice
-//! bounds and returns an error instead of panicking on untrusted network input.
+//! Zero I/O and zero heap allocations.
 
 const std = @import("std");
 const mem = std.mem;
@@ -9,19 +7,20 @@ const mem = std.mem;
 pub const record_header_len: usize = 5;
 pub const handshake_header_len: usize = 4;
 
-/// Maximum plaintext bytes in a single TLS record (RFC 8446 §5.1 / RFC 5246 §6.2.1).
+/// Maximum plaintext bytes per TLS record (RFC 8446 §5.1 / RFC 5246 §6.2.1).
 pub const max_cleartext_len: usize = 1 << 14; // 16384
 
 /// Maximum TLS 1.3 TLSCiphertext payload length: 2^14 + 256 (RFC 8446 §5.2).
-/// Modern TLS 1.2 AEAD records fit well within this bound (max 16384 + 8 + 16 = 16408).
 pub const max_ciphertext_len: usize = max_cleartext_len + 256; // 16640
 
-/// Minimum input buffer size required to receive and decrypt any TLS record in place.
+/// Minimum input buffer size for in-place record decryption (5 + 16640).
 pub const max_ciphertext_record_len: usize = record_header_len + max_ciphertext_len; // 16645
 
-/// Maximum bytes produced when encrypting a single max-size record (TLS 1.2 AES-GCM
-/// needs 5 header + 8 explicit nonce + 16384 payload + 16 tag = 16413; TLS 1.3 needs 16406).
+/// Recommended output buffer size for a full-size encrypted record (5 + 8 + 16384 + 16).
 pub const max_encrypted_record_len: usize = record_header_len + 8 + max_cleartext_len + 16; // 16413
+
+/// Minimum output buffer size accepted by handshake and connection entrypoints.
+pub const min_output_buffer_len: usize = 2048;
 
 /// RFC 8446 §4.1.3: Special ServerHello.random value indicating HelloRetryRequest.
 pub const hello_retry_request_random: [32]u8 = .{
@@ -637,8 +636,25 @@ pub const Encoder = struct {
     }
 };
 
-/// Maps an internal protocol error to the appropriate RFC 8446 / 5246 fatal alert description,
-/// or `null` when the error is a local transport/resource issue rather than a peer violation.
+/// Tracks extension types seen within one extension block to reject duplicates (RFC 8446 §4.2).
+pub const ExtensionSet = struct {
+    seen: [64]u16 = undefined,
+    len: usize = 0,
+
+    pub fn add(self: *ExtensionSet, ext_type: ExtensionType) error{TlsIllegalParameter}!void {
+        const raw = @backingInt(ext_type);
+        for (self.seen[0..self.len]) |prev| {
+            if (prev == raw) return error.TlsIllegalParameter;
+        }
+        if (self.len < self.seen.len) {
+            self.seen[self.len] = raw;
+            self.len += 1;
+        }
+    }
+};
+
+/// Maps an internal protocol error to its RFC 8446 / 5246 fatal alert description,
+/// or `null` for local transport/resource errors.
 pub fn alertForError(err: anyerror) ?Alert.Description {
     return switch (err) {
         error.TlsUnexpectedMessage => .unexpected_message,
@@ -700,18 +716,47 @@ test "Decoder and Encoder round-trip nested vectors and bounds" {
     try std.testing.expectEqualStrings("example.com", try ext_dec.readVec(u16));
     try ext_dec.expectEmpty();
 
-    // Truncated input always errors cleanly.
+    // Truncated input and trailing bytes both fail cleanly.
     var bad = Decoder.init(enc.written()[0..5]);
     try std.testing.expectError(error.TlsDecodeError, bad.readSlice(6));
+    var trailing = Decoder.init(enc.written());
+    _ = try trailing.readByte();
+    try std.testing.expectError(error.TlsDecodeError, trailing.expectEmpty());
+
+    // Encoder rejects buffer overflow and vector length overflow.
+    var tiny: [3]u8 = undefined;
+    var small_enc = Encoder.init(&tiny);
+    try std.testing.expectError(error.TlsBufferTooSmall, small_enc.writeSlice("abcd"));
+    var big_buf: [300]u8 = undefined;
+    var big_enc = Encoder.init(&big_buf);
+    try std.testing.expectError(error.TlsBufferTooSmall, big_enc.writeVec(u8, big_buf[0..256]));
 }
 
-test "RecordHeader round-trip" {
+test "RecordHeader, Alert, ExtensionSet, and algorithm classification" {
     const hdr: RecordHeader = .{
         .content_type = .application_data,
         .legacy_version = .tls_1_2,
         .length = 1234,
     };
-    const encoded = hdr.encode();
-    const parsed = RecordHeader.parse(encoded);
-    try std.testing.expectEqual(hdr, parsed);
+    try std.testing.expectEqual(hdr, RecordHeader.parse(hdr.encode()));
+
+    const alert = Alert.fatal(.bad_record_mac);
+    try std.testing.expectEqual(alert, Alert.fromBytes(alert.toBytes()));
+    try std.testing.expectEqual(error.TlsAlertBadRecordMac, alert.description.toError());
+    try std.testing.expectEqual(error.TlsAlertUnknown, (@as(Alert.Description, @fromBackingInt(250))).toError());
+
+    try std.testing.expectEqual(@as(?Alert.Description, .decode_error), alertForError(error.TlsDecodeError));
+    try std.testing.expectEqual(@as(?Alert.Description, .unknown_ca), alertForError(error.CertificateIssuerNotFound));
+    try std.testing.expectEqual(@as(?Alert.Description, null), alertForError(error.ReadFailed));
+
+    var exts: ExtensionSet = .{};
+    try exts.add(.server_name);
+    try exts.add(.alpn);
+    try std.testing.expectError(error.TlsIllegalParameter, exts.add(.server_name));
+
+    try std.testing.expect(!SignatureScheme.rsa_pkcs1_sha256.isTls13Allowed());
+    try std.testing.expect(SignatureScheme.rsa_pss_rsae_sha256.isTls13Allowed());
+    try std.testing.expect(!NamedGroup.x25519_ml_kem768.isTls12Curve());
+    try std.testing.expect(NamedGroup.x25519_ml_kem768.isSupported());
+    try std.testing.expectEqual(@as(?Version, null), (@as(CipherSuite, @fromBackingInt(0x002f))).protocolVersion());
 }

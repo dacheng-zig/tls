@@ -1,10 +1,7 @@
-//! Trust store, X.509 certificate chain verification, and ECDSA/Ed25519 signing.
+//! Trust store, X.509 chain and signature verification, and ECDSA/Ed25519 signing.
 //!
-//! - Verification supports modern RSA (2048/3072/4096-bit, PKCS#1 v1.5 and PSS),
-//!   ECDSA (P-256, P-384), and Ed25519 peer certificates via `std.crypto.Certificate`.
-//! - Signing (for mTLS client certificates and TLS 1.3 servers) supports modern
-//!   ECDSA (P-256, P-384) and Ed25519 private keys in PKCS#8 or SEC1 PEM/DER format,
-//!   delegating 100% of cryptographic operations to `std.crypto`.
+//! Peer verification supports RSA (2048/3072/4096 PKCS#1 v1.5 & PSS), ECDSA (P-256/P-384),
+//! and Ed25519. Local signing supports ECDSA (P-256/P-384) and Ed25519 in PKCS#8 or SEC1 PEM.
 
 const std = @import("std");
 const crypto = std.crypto;
@@ -82,19 +79,10 @@ pub const TrustStore = struct {
     ) !void {
         const now_sec: i64 = now.toSeconds();
         const b64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
-        const begin_marker = "-----BEGIN CERTIFICATE-----";
-        const end_marker = "-----END CERTIFICATE-----";
-
-        var start: usize = 0;
+        var iter = PemBlockIterator.init(pem_bytes, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
         var found_any = false;
-        while (mem.findPos(u8, pem_bytes, start, begin_marker)) |begin_pos| {
+        while (try iter.next()) |encoded| {
             found_any = true;
-            const body_start = begin_pos + begin_marker.len;
-            const body_end = mem.findPos(u8, pem_bytes, body_start, end_marker) orelse
-                return error.MissingEndCertificateMarker;
-            start = body_end + end_marker.len;
-
-            const encoded = mem.trim(u8, pem_bytes[body_start..body_end], " \t\r\n");
             const decoded_upper = encoded.len / 4 * 3 + 3;
             try self.bundle.bytes.ensureUnusedCapacity(gpa, decoded_upper);
 
@@ -102,10 +90,9 @@ pub const TrustStore = struct {
             const dest = self.bundle.bytes.allocatedSlice()[decoded_start..];
             const decoded_len = try b64.decode(dest, encoded);
             self.bundle.bytes.items.len += decoded_len;
-            self.bundle.parseCert(gpa, decoded_start, now_sec) catch |err| {
-                self.bundle.bytes.items.len = decoded_start;
-                return err;
-            };
+            errdefer self.bundle.bytes.items.len = decoded_start;
+            try validateX509Der(self.bundle.bytes.items[decoded_start..]);
+            try self.bundle.parseCert(gpa, decoded_start, now_sec);
         }
         if (!found_any) return error.InvalidPemCertificate;
     }
@@ -117,9 +104,147 @@ pub const TrustStore = struct {
         der_bytes: []const u8,
         now: Io.Timestamp,
     ) !void {
+        try validateX509Der(der_bytes);
         const decoded_start: u32 = @intCast(self.bundle.bytes.items.len);
         try self.bundle.bytes.appendSlice(gpa, der_bytes);
+        errdefer self.bundle.bytes.items.len = decoded_start;
         try self.bundle.parseCert(gpa, decoded_start, now.toSeconds());
+    }
+};
+
+/// Bounds-checked DER element parser (std's `der.Element.parse` does not check slice bounds).
+fn parseDerElem(bytes: []const u8, start: usize, limit: usize) error{CertificateFieldHasInvalidLength}!der.Element {
+    if (limit > bytes.len or start + 2 > limit) return error.CertificateFieldHasInvalidLength;
+    const identifier: @FieldType(der.Element, "identifier") = @bitCast(bytes[start]);
+    const size_byte = bytes[start + 1];
+    var i = start + 2;
+    var content_len: usize = 0;
+
+    if ((size_byte >> 7) == 0) {
+        content_len = size_byte;
+    } else {
+        const len_size: u7 = @truncate(size_byte);
+        // Reject indefinite length (0x80) and > 4-byte lengths.
+        if (len_size == 0 or len_size > 4) return error.CertificateFieldHasInvalidLength;
+        if (i + len_size > limit) return error.CertificateFieldHasInvalidLength;
+        for (bytes[i .. i + len_size]) |b| {
+            content_len = (content_len << 8) | b;
+        }
+        i += len_size;
+    }
+
+    const end = std.math.add(usize, i, content_len) catch return error.CertificateFieldHasInvalidLength;
+    if (end > limit) return error.CertificateFieldHasInvalidLength;
+    const start_u32 = std.math.cast(u32, i) orelse return error.CertificateFieldHasInvalidLength;
+    const end_u32 = std.math.cast(u32, end) orelse return error.CertificateFieldHasInvalidLength;
+    return .{
+        .identifier = identifier,
+        .slice = .{ .start = start_u32, .end = end_u32 },
+    };
+}
+
+/// Validates X.509 DER element bounds before invoking `std.crypto.Certificate.parse`,
+/// preventing out-of-bounds panics on untrusted network certificates.
+fn validateX509Der(bytes: []const u8) error{ CertificateFieldHasInvalidLength, CertificateFieldHasWrongDataType }!void {
+    const cert_seq = try parseDerElem(bytes, 0, bytes.len);
+    if (cert_seq.identifier.tag != .sequence or cert_seq.slice.end != bytes.len) {
+        return error.CertificateFieldHasInvalidLength;
+    }
+
+    const tbs = try parseDerElem(bytes, cert_seq.slice.start, cert_seq.slice.end);
+    if (tbs.identifier.tag != .sequence) return error.CertificateFieldHasWrongDataType;
+
+    const ver_or_serial = try parseDerElem(bytes, tbs.slice.start, tbs.slice.end);
+    const serial = if (@as(u8, @bitCast(ver_or_serial.identifier)) == 0xa0) blk: {
+        const inner_ver = try parseDerElem(bytes, ver_or_serial.slice.start, ver_or_serial.slice.end);
+        if (inner_ver.slice.start >= inner_ver.slice.end) return error.CertificateFieldHasInvalidLength;
+        break :blk try parseDerElem(bytes, ver_or_serial.slice.end, tbs.slice.end);
+    } else ver_or_serial;
+
+    const tbs_sig = try parseDerElem(bytes, serial.slice.end, tbs.slice.end);
+    const issuer = try parseDerElem(bytes, tbs_sig.slice.end, tbs.slice.end);
+    const validity = try parseDerElem(bytes, issuer.slice.end, tbs.slice.end);
+    const not_before = try parseDerElem(bytes, validity.slice.start, validity.slice.end);
+    _ = try parseDerElem(bytes, not_before.slice.end, validity.slice.end);
+
+    const subject = try parseDerElem(bytes, validity.slice.end, tbs.slice.end);
+    var name_i: usize = subject.slice.start;
+    while (name_i < subject.slice.end) {
+        const rdn = try parseDerElem(bytes, name_i, subject.slice.end);
+        var rdn_i: usize = rdn.slice.start;
+        while (rdn_i < rdn.slice.end) {
+            const atav = try parseDerElem(bytes, rdn_i, rdn.slice.end);
+            var atav_i: usize = atav.slice.start;
+            while (atav_i < atav.slice.end) {
+                const ty = try parseDerElem(bytes, atav_i, atav.slice.end);
+                const val = try parseDerElem(bytes, ty.slice.end, atav.slice.end);
+                atav_i = val.slice.end;
+            }
+            rdn_i = atav.slice.end;
+        }
+        name_i = rdn.slice.end;
+    }
+
+    const spki = try parseDerElem(bytes, subject.slice.end, tbs.slice.end);
+    const spki_alg = try parseDerElem(bytes, spki.slice.start, spki.slice.end);
+    const spki_oid = try parseDerElem(bytes, spki_alg.slice.start, spki_alg.slice.end);
+    if (spki_oid.slice.end < spki_alg.slice.end) {
+        _ = try parseDerElem(bytes, spki_oid.slice.end, spki_alg.slice.end);
+    }
+    const spki_pk = try parseDerElem(bytes, spki_alg.slice.end, spki.slice.end);
+    if (spki_pk.identifier.tag != .bitstring or spki_pk.slice.start >= spki_pk.slice.end) {
+        return error.CertificateFieldHasInvalidLength;
+    }
+
+    // Optional v3 extensions (tag [3] == 0xa3 -> identifier.tag == .bitstring in std's enum).
+    if (spki.slice.end < tbs.slice.end) {
+        const outer_ext = try parseDerElem(bytes, spki.slice.end, tbs.slice.end);
+        if (outer_ext.identifier.tag == .bitstring) {
+            const exts = try parseDerElem(bytes, outer_ext.slice.start, outer_ext.slice.end);
+            var ext_i: usize = exts.slice.start;
+            while (ext_i < exts.slice.end) {
+                const ext = try parseDerElem(bytes, ext_i, exts.slice.end);
+                const oid = try parseDerElem(bytes, ext.slice.start, ext.slice.end);
+                const next = try parseDerElem(bytes, oid.slice.end, ext.slice.end);
+                if (next.identifier.tag == .boolean) {
+                    _ = try parseDerElem(bytes, next.slice.end, ext.slice.end);
+                }
+                ext_i = ext.slice.end;
+            }
+        }
+    }
+
+    const sig_alg = try parseDerElem(bytes, tbs.slice.end, cert_seq.slice.end);
+    _ = try parseDerElem(bytes, sig_alg.slice.start, sig_alg.slice.end);
+    const sig_val = try parseDerElem(bytes, sig_alg.slice.end, cert_seq.slice.end);
+    if (sig_val.identifier.tag != .bitstring or sig_val.slice.start >= sig_val.slice.end) {
+        return error.CertificateFieldHasInvalidLength;
+    }
+}
+
+fn validateRsaKeyDer(bytes: []const u8) error{CertificateFieldHasInvalidLength}!void {
+    const seq = try parseDerElem(bytes, 0, bytes.len);
+    const mod = try parseDerElem(bytes, seq.slice.start, seq.slice.end);
+    _ = try parseDerElem(bytes, mod.slice.end, seq.slice.end);
+}
+
+const PemBlockIterator = struct {
+    pem: []const u8,
+    begin: []const u8,
+    end: []const u8,
+    pos: usize = 0,
+
+    fn init(pem: []const u8, begin: []const u8, end: []const u8) PemBlockIterator {
+        return .{ .pem = pem, .begin = begin, .end = end };
+    }
+
+    fn next(self: *PemBlockIterator) !?[]const u8 {
+        const begin_pos = mem.findPos(u8, self.pem, self.pos, self.begin) orelse return null;
+        const body_start = begin_pos + self.begin.len;
+        const body_end = mem.findPos(u8, self.pem, body_start, self.end) orelse
+            return error.MissingEndCertificateMarker;
+        self.pos = body_end + self.end.len;
+        return mem.trim(u8, self.pem[body_start..body_end], " \t\r\n");
     }
 };
 
@@ -203,6 +328,7 @@ pub const PeerPublicKey = struct {
         msg: []const u8,
     ) !void {
         if (std.meta.activeTag(self.algo) != expected_algo) return error.TlsBadSignatureScheme;
+        validateRsaKeyDer(self.keyBytes()) catch return error.CertificatePublicKeyInvalid;
         const pk_parts = Certificate.rsa.PublicKey.parseDer(self.keyBytes()) catch return error.CertificatePublicKeyInvalid;
         const modulus = pk_parts.modulus;
         const pub_key = Certificate.rsa.PublicKey.fromBytes(pk_parts.exponent, modulus) catch return error.CertificatePublicKeyInvalid;
@@ -253,18 +379,17 @@ pub fn verifyCertificateMessage(
         const cert_der = try list_dec.readVec(u24);
         if (cert_der.len == 0) return error.TlsDecodeError;
         if (version == .tls_1_3) {
-            // Skip per-certificate extensions (validated structurally for bounds).
             var ext_dec = try list_dec.subDecoder(u16);
             while (!ext_dec.isEmpty()) {
                 _ = try ext_dec.readInt(u16);
                 _ = try ext_dec.readVec(u16);
             }
         }
-        if (cert_count < parsed_certs.len) {
-            const c: Certificate = .{ .buffer = cert_der, .index = 0 };
-            parsed_certs[cert_count] = try c.parse();
-            cert_count += 1;
-        }
+        if (cert_count >= parsed_certs.len) return error.TlsRecordOverflow;
+        try validateX509Der(cert_der);
+        const c: Certificate = .{ .buffer = cert_der, .index = 0 };
+        parsed_certs[cert_count] = try c.parse();
+        cert_count += 1;
     }
 
     const leaf = parsed_certs[0];
@@ -283,12 +408,10 @@ pub fn verifyCertificateMessage(
                 try leaf.verifyHostName(host);
             }
 
-            // Validate leaf time window even if verified directly by root.
             if (now_sec < leaf.validity.not_before) return error.CertificateNotYetValid;
             if (now_sec > leaf.validity.not_after) return error.CertificateExpired;
 
             // Walk chain from leaf toward a trusted anchor in `store`.
-            // Handles ordered chains and skips unrelated extra certificates.
             var current = leaf;
             var used: [16]bool = @splat(false);
             used[0] = true;
@@ -301,19 +424,24 @@ pub fn verifyCertificateMessage(
                     else => return err,
                 }
 
-                // Try to find an issuer among remaining peer-supplied intermediate certs.
+                // Try peer-supplied intermediates matching `current.issuer()`.
+                // If multiple share a subject DN (e.g. cross-signed), continue on failure.
                 var advanced = false;
+                var last_err: ?anyerror = null;
                 for (1..cert_count) |i| {
                     if (used[i]) continue;
                     const candidate = parsed_certs[i];
                     if (!mem.eql(u8, current.issuer(), candidate.subject())) continue;
-                    try current.verify(candidate, now_sec);
+                    current.verify(candidate, now_sec) catch |err| {
+                        last_err = err;
+                        continue;
+                    };
                     used[i] = true;
                     current = candidate;
                     advanced = true;
                     break;
                 }
-                if (!advanced) return error.CertificateIssuerNotFound;
+                if (!advanced) return last_err orelse error.CertificateIssuerNotFound;
             }
         },
     }
@@ -428,34 +556,34 @@ pub const PrivateKey = union(enum) {
 
     /// Parses a PEM-encoded PKCS#8 (`PRIVATE KEY`) or SEC1 (`EC PRIVATE KEY`) private key.
     pub fn parsePem(pem_bytes: []const u8) !PrivateKey {
-        const pkcs8_begin = "-----BEGIN PRIVATE KEY-----";
-        const pkcs8_end = "-----END PRIVATE KEY-----";
-        const ec_begin = "-----BEGIN EC PRIVATE KEY-----";
-        const ec_end = "-----END EC PRIVATE KEY-----";
-
         var der_buf: [512]u8 = undefined;
         defer crypto.secureZero(u8, &der_buf);
-        const b64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
 
-        if (mem.find(u8, pem_bytes, pkcs8_begin)) |start| {
-            const body_start = start + pkcs8_begin.len;
-            const body_end = mem.findPos(u8, pem_bytes, body_start, pkcs8_end) orelse return error.InvalidPrivateKey;
-            const encoded = mem.trim(u8, pem_bytes[body_start..body_end], " \t\r\n");
-            if (encoded.len / 4 * 3 > der_buf.len) return error.UnsupportedPrivateKey;
-            const len = b64.decode(&der_buf, encoded) catch return error.InvalidPrivateKey;
-            return parsePkcs8Der(der_buf[0..len]);
+        if (try decodePemBlock(pem_bytes, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", &der_buf)) |der_slice| {
+            return parsePkcs8Der(der_slice);
         }
-
-        if (mem.find(u8, pem_bytes, ec_begin)) |start| {
-            const body_start = start + ec_begin.len;
-            const body_end = mem.findPos(u8, pem_bytes, body_start, ec_end) orelse return error.InvalidPrivateKey;
-            const encoded = mem.trim(u8, pem_bytes[body_start..body_end], " \t\r\n");
-            if (encoded.len / 4 * 3 > der_buf.len) return error.UnsupportedPrivateKey;
-            const len = b64.decode(&der_buf, encoded) catch return error.InvalidPrivateKey;
-            return parseSec1Der(der_buf[0..len], null);
+        if (try decodePemBlock(pem_bytes, "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----", &der_buf)) |der_slice| {
+            return parseSec1Der(der_slice, null);
         }
-
         return error.UnsupportedPrivateKey;
+    }
+
+    fn decodePemBlock(
+        pem_bytes: []const u8,
+        begin_marker: []const u8,
+        end_marker: []const u8,
+        out_buf: []u8,
+    ) !?[]const u8 {
+        const start = mem.find(u8, pem_bytes, begin_marker) orelse return null;
+        const body_start = start + begin_marker.len;
+        const body_end = mem.findPos(u8, pem_bytes, body_start, end_marker) orelse return error.InvalidPrivateKey;
+        const encoded = mem.trim(u8, pem_bytes[body_start..body_end], " \t\r\n");
+        const b64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
+        const len = b64.decode(out_buf, encoded) catch |err| switch (err) {
+            error.NoSpaceLeft => return error.UnsupportedPrivateKey,
+            else => return error.InvalidPrivateKey,
+        };
+        return out_buf[0..len];
     }
 
     const oid_ec_public_key = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 };
@@ -465,27 +593,27 @@ pub const PrivateKey = union(enum) {
 
     fn parsePkcs8Der(bytes: []const u8) !PrivateKey {
         // PrivateKeyInfo ::= SEQUENCE { version INTEGER, privateKeyAlgorithm AlgorithmIdentifier, privateKey OCTET STRING }
-        const seq = try der.Element.parse(bytes, 0);
-        if (seq.identifier.tag != .sequence) return error.InvalidPrivateKey;
+        const seq = parseDerElem(bytes, 0, bytes.len) catch return error.InvalidPrivateKey;
+        if (seq.identifier.tag != .sequence or seq.slice.end != bytes.len) return error.InvalidPrivateKey;
 
-        const ver = try der.Element.parse(bytes, seq.slice.start);
+        const ver = parseDerElem(bytes, seq.slice.start, seq.slice.end) catch return error.InvalidPrivateKey;
         if (ver.identifier.tag != .integer) return error.InvalidPrivateKey;
 
-        const alg = try der.Element.parse(bytes, ver.slice.end);
+        const alg = parseDerElem(bytes, ver.slice.end, seq.slice.end) catch return error.InvalidPrivateKey;
         if (alg.identifier.tag != .sequence) return error.InvalidPrivateKey;
 
-        const alg_oid = try der.Element.parse(bytes, alg.slice.start);
+        const alg_oid = parseDerElem(bytes, alg.slice.start, alg.slice.end) catch return error.InvalidPrivateKey;
         if (alg_oid.identifier.tag != .object_identifier) return error.InvalidPrivateKey;
         const oid_bytes = bytes[alg_oid.slice.start..alg_oid.slice.end];
 
-        const pk_oct = try der.Element.parse(bytes, alg.slice.end);
+        const pk_oct = parseDerElem(bytes, alg.slice.end, seq.slice.end) catch return error.InvalidPrivateKey;
         if (pk_oct.identifier.tag != .octetstring) return error.InvalidPrivateKey;
         const pk_bytes = bytes[pk_oct.slice.start..pk_oct.slice.end];
 
         if (mem.eql(u8, oid_bytes, &oid_ed25519)) {
             // RFC 8410: CurvePrivateKey ::= OCTET STRING (32-byte seed)
-            const seed_oct = try der.Element.parse(pk_bytes, 0);
-            if (seed_oct.identifier.tag != .octetstring) return error.InvalidPrivateKey;
+            const seed_oct = parseDerElem(pk_bytes, 0, pk_bytes.len) catch return error.InvalidPrivateKey;
+            if (seed_oct.identifier.tag != .octetstring or seed_oct.slice.end != pk_bytes.len) return error.InvalidPrivateKey;
             const seed = pk_bytes[seed_oct.slice.start..seed_oct.slice.end];
             if (seed.len != Ed25519.KeyPair.seed_length) return error.InvalidPrivateKey;
             return .{ .ed25519 = try Ed25519.KeyPair.generateDeterministic(seed[0..32].*) };
@@ -494,7 +622,7 @@ pub const PrivateKey = union(enum) {
         if (mem.eql(u8, oid_bytes, &oid_ec_public_key)) {
             var hint_curve: ?Certificate.NamedCurve = null;
             if (alg_oid.slice.end < alg.slice.end) {
-                const param_oid = try der.Element.parse(bytes, alg_oid.slice.end);
+                const param_oid = parseDerElem(bytes, alg_oid.slice.end, alg.slice.end) catch return error.InvalidPrivateKey;
                 if (param_oid.identifier.tag == .object_identifier) {
                     hint_curve = parseCurveOid(bytes[param_oid.slice.start..param_oid.slice.end]) orelse
                         return error.UnsupportedPrivateKey;
@@ -508,21 +636,21 @@ pub const PrivateKey = union(enum) {
 
     fn parseSec1Der(bytes: []const u8, hint_curve: ?Certificate.NamedCurve) !PrivateKey {
         // ECPrivateKey ::= SEQUENCE { version INTEGER (1), privateKey OCTET STRING, [0] EXPLICIT NamedCurve OPTIONAL, ... }
-        const seq = try der.Element.parse(bytes, 0);
-        if (seq.identifier.tag != .sequence) return error.InvalidPrivateKey;
+        const seq = parseDerElem(bytes, 0, bytes.len) catch return error.InvalidPrivateKey;
+        if (seq.identifier.tag != .sequence or seq.slice.end != bytes.len) return error.InvalidPrivateKey;
 
-        const ver = try der.Element.parse(bytes, seq.slice.start);
+        const ver = parseDerElem(bytes, seq.slice.start, seq.slice.end) catch return error.InvalidPrivateKey;
         if (ver.identifier.tag != .integer) return error.InvalidPrivateKey;
 
-        const key_oct = try der.Element.parse(bytes, ver.slice.end);
+        const key_oct = parseDerElem(bytes, ver.slice.end, seq.slice.end) catch return error.InvalidPrivateKey;
         if (key_oct.identifier.tag != .octetstring) return error.InvalidPrivateKey;
         const raw_key = bytes[key_oct.slice.start..key_oct.slice.end];
 
         var curve = hint_curve;
         if (curve == null and key_oct.slice.end < seq.slice.end) {
-            const next = try der.Element.parse(bytes, key_oct.slice.end);
+            const next = parseDerElem(bytes, key_oct.slice.end, seq.slice.end) catch return error.InvalidPrivateKey;
             if (next.identifier.class == .context_specific and @backingInt(next.identifier.tag) == 0) {
-                const c_oid = try der.Element.parse(bytes, next.slice.start);
+                const c_oid = parseDerElem(bytes, next.slice.start, next.slice.end) catch return error.InvalidPrivateKey;
                 if (c_oid.identifier.tag == .object_identifier) {
                     curve = parseCurveOid(bytes[c_oid.slice.start..c_oid.slice.end]) orelse
                         return error.UnsupportedPrivateKey;
@@ -596,28 +724,19 @@ pub const CertKeyPair = struct {
     }
 
     /// Loads a PEM certificate chain and PEM private key from in-memory slices,
-    /// verifying at load time that the private key matches the leaf certificate.
+    /// validating all certificates in the chain and verifying the private key matches the leaf.
     pub fn fromPem(gpa: mem.Allocator, cert_pem: []const u8, key_pem: []const u8) !CertKeyPair {
         var key = try PrivateKey.parsePem(key_pem);
         errdefer key.deinit();
 
         const b64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
-        const begin_marker = "-----BEGIN CERTIFICATE-----";
-        const end_marker = "-----END CERTIFICATE-----";
-
         var der_list: std.ArrayList(u8) = .empty;
         errdefer der_list.deinit(gpa);
         var ranges: std.ArrayList(Range) = .empty;
         errdefer ranges.deinit(gpa);
 
-        var start: usize = 0;
-        while (mem.findPos(u8, cert_pem, start, begin_marker)) |begin_pos| {
-            const body_start = begin_pos + begin_marker.len;
-            const body_end = mem.findPos(u8, cert_pem, body_start, end_marker) orelse
-                return error.MissingEndCertificateMarker;
-            start = body_end + end_marker.len;
-
-            const encoded = mem.trim(u8, cert_pem[body_start..body_end], " \t\r\n");
+        var iter = PemBlockIterator.init(cert_pem, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
+        while (try iter.next()) |encoded| {
             const decoded_upper = encoded.len / 4 * 3 + 3;
             try der_list.ensureUnusedCapacity(gpa, decoded_upper);
 
@@ -630,13 +749,15 @@ pub const CertKeyPair = struct {
 
         if (ranges.items.len == 0) return error.InvalidPemCertificate;
 
-        // Parse leaf cert and confirm it matches the private key right away.
-        const leaf_range = ranges.items[0];
-        const parsed_leaf = try (Certificate{
-            .buffer = der_list.items[leaf_range.start..leaf_range.end],
-            .index = 0,
-        }).parse();
-        if (!key.matchesLeafCert(parsed_leaf)) return error.PrivateKeyMismatch;
+        for (ranges.items, 0..) |r, idx| {
+            const cert_der = der_list.items[r.start..r.end];
+            try validateX509Der(cert_der);
+            const parsed = try (Certificate{
+                .buffer = cert_der,
+                .index = 0,
+            }).parse();
+            if (idx == 0 and !key.matchesLeafCert(parsed)) return error.PrivateKeyMismatch;
+        }
 
         return .{
             .der_bytes = try der_list.toOwnedSlice(gpa),
@@ -670,23 +791,15 @@ pub const CertKeyPair = struct {
         cert_path: []const u8,
         key_path: []const u8,
     ) !CertKeyPair {
-        const cert_pem = try Io.Dir.cwd().readFileAlloc(io, cert_path, gpa, .limited(256 * 1024));
-        defer gpa.free(cert_pem);
-        const key_pem = try Io.Dir.cwd().readFileAlloc(io, key_path, gpa, .limited(16 * 1024));
-        defer {
-            crypto.secureZero(u8, key_pem);
-            gpa.free(key_pem);
-        }
-        return fromPem(gpa, cert_pem, key_pem);
+        return fromFilePath(gpa, io, .cwd(), cert_path, key_path);
     }
 };
 
-test "PrivateKey signs and verifies ECDSA P-256, P-384, and Ed25519" {
+test "PrivateKey signs, prehash-signs, and verifies ECDSA P-256, P-384, and Ed25519" {
     var prng = std.Random.DefaultPrng.init(0xdead_beef);
     const rng = prng.random();
     const msg = "TLS 1.3 handshake signature check";
 
-    // P-256
     {
         var seed: [EcdsaP256.KeyPair.seed_length]u8 = undefined;
         rng.bytes(&seed);
@@ -702,9 +815,22 @@ test "PrivateKey signs and verifies ECDSA P-256, P-384, and Ed25519" {
             error.TlsBadSignatureScheme,
             peer.verifySignature(.tls_1_3, .ecdsa_secp384r1_sha384, sig.slice(), msg),
         );
+        try std.testing.expectError(
+            error.TlsBadSignatureScheme,
+            peer.verifySignature(.tls_1_3, .rsa_pkcs1_sha256, sig.slice(), msg),
+        );
+        try std.testing.expectError(
+            error.InvalidSignature,
+            peer.verifySignature(.tls_1_3, .ecdsa_secp256r1_sha256, sig.slice(), "tampered"),
+        );
+
+        var digest: [32]u8 = undefined;
+        crypto.hash.sha2.Sha256.hash(msg, &digest, .{});
+        const pre_sig = try pk.signPrehashed(&digest, rng);
+        try peer.verifySignature(.tls_1_2, .ecdsa_secp256r1_sha256, pre_sig.slice(), msg);
+        try std.testing.expectError(error.TlsIllegalParameter, pk.signPrehashed(digest[0..16], rng));
     }
 
-    // P-384
     {
         var seed: [EcdsaP384.KeyPair.seed_length]u8 = undefined;
         rng.bytes(&seed);
@@ -716,9 +842,13 @@ test "PrivateKey signs and verifies ECDSA P-256, P-384, and Ed25519" {
         var peer: PeerPublicKey = .{ .algo = .{ .X9_62_id_ecPublicKey = .secp384r1 }, .len = 97 };
         peer.buf[0..97].* = kp.public_key.toUncompressedSec1();
         try peer.verifySignature(.tls_1_3, .ecdsa_secp384r1_sha384, sig.slice(), msg);
+
+        var digest: [48]u8 = undefined;
+        crypto.hash.sha2.Sha384.hash(msg, &digest, .{});
+        const pre_sig = try pk.signPrehashed(&digest, rng);
+        try peer.verifySignature(.tls_1_2, .ecdsa_secp384r1_sha384, pre_sig.slice(), msg);
     }
 
-    // Ed25519
     {
         var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
         rng.bytes(&seed);
@@ -730,5 +860,36 @@ test "PrivateKey signs and verifies ECDSA P-256, P-384, and Ed25519" {
         var peer: PeerPublicKey = .{ .algo = .curveEd25519, .len = 32 };
         peer.buf[0..32].* = kp.public_key.toBytes();
         try peer.verifySignature(.tls_1_3, .ed25519, sig.slice(), msg);
+        try std.testing.expectError(error.TlsBadSignatureScheme, pk.signPrehashed("01234567890123456789012345678901", rng));
     }
+}
+
+test "TrustStore and PrivateKey reject malformed PEM/DER cleanly without corrupting state" {
+    const gpa = std.testing.allocator;
+    const now: Io.Timestamp = .{ .nanoseconds = 1_700_000_000 * std.time.ns_per_s };
+
+    var store = TrustStore.empty;
+    defer store.deinit(gpa);
+
+    try std.testing.expectError(error.InvalidPemCertificate, store.addPem(gpa, "not a pem", now));
+    try std.testing.expectError(
+        error.MissingEndCertificateMarker,
+        store.addPem(gpa, "-----BEGIN CERTIFICATE-----\nAAAA", now),
+    );
+    try std.testing.expectError(error.CertificateFieldHasInvalidLength, store.addDer(gpa, &.{ 0x30, 0x80 }, now));
+    try std.testing.expectEqual(@as(usize, 0), store.bundle.bytes.items.len);
+
+    try std.testing.expectError(error.UnsupportedPrivateKey, PrivateKey.parsePem("no key here"));
+    try std.testing.expectError(error.InvalidPrivateKey, PrivateKey.parsePem("-----BEGIN PRIVATE KEY-----\nAAAA"));
+    try std.testing.expectError(
+        error.InvalidPrivateKey,
+        PrivateKey.parsePem("-----BEGIN PRIVATE KEY-----\nMC4CAQAw\n-----END PRIVATE KEY-----"),
+    );
+
+    // Empty TLS 1.3 Certificate message: allowed when allow_empty=true, rejected when false.
+    const empty_tls13 = [_]u8{ 0, 0, 0, 0 };
+    try std.testing.expectEqual(@as(?PeerPublicKey, null), try verifyCertificateMessage(.tls_1_3, &empty_tls13, "", .insecure_skip_verify, 0, true));
+    try std.testing.expectError(error.TlsCertificateRequired, verifyCertificateMessage(.tls_1_3, &empty_tls13, "", .insecure_skip_verify, 0, false));
+    // Non-empty certificate_request_context rejected.
+    try std.testing.expectError(error.TlsIllegalParameter, verifyCertificateMessage(.tls_1_3, &.{ 1, 0, 0, 0, 0 }, "", .insecure_skip_verify, 0, true));
 }

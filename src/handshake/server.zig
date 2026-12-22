@@ -1,11 +1,4 @@
-//! Explicit state-machine TLS 1.3 server handshake (RFC 8446).
-//!
-//! Supported features:
-//! - TLS 1.3 (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305)
-//! - Key exchange: X25519MLKEM768, X25519, P-256, P-384 + automatic HelloRetryRequest
-//! - Static certificate or dynamic SNI certificate selector callback
-//! - ALPN protocol negotiation
-//! - Optional or required mTLS client certificate authentication (verifies RSA/ECDSA/Ed25519 client certs)
+//! TLS 1.3 (RFC 8446) server handshake.
 
 const std = @import("std");
 const Io = std.Io;
@@ -15,7 +8,6 @@ const crypto = @import("../crypto.zig");
 const cert = @import("../cert.zig");
 const conn_mod = @import("../connection.zig");
 const hs_stream = @import("stream.zig");
-const client_hs = @import("client.zig");
 
 const HandshakeStream = hs_stream.HandshakeStream;
 pub const KeyLog = hs_stream.KeyLog;
@@ -23,10 +15,9 @@ pub const KeyLog = hs_stream.KeyLog;
 pub const ClientAuth = union(enum) {
     /// Do not send `CertificateRequest`.
     none,
-    /// Send `CertificateRequest`; accept an empty client certificate, verify against
-    /// `TrustStore` if the client sends one.
+    /// Send `CertificateRequest`; accept an empty certificate, or verify against `TrustStore`.
     request: *const cert.TrustStore,
-    /// Send `CertificateRequest` and require a valid client certificate chaining to `TrustStore`.
+    /// Send `CertificateRequest` and require a client certificate chaining to `TrustStore`.
     require: *const cert.TrustStore,
 };
 
@@ -57,17 +48,17 @@ pub const ServerConfig = struct {
     alpn_protocols: []const []const u8 = &.{},
     /// If true and both sides advertise ALPN without overlap, fail with `no_application_protocol`.
     require_alpn_match: bool = false,
-    /// Optional PRNG/CSPRNG; if omitted, `io` is used for OS CSPRNG.
+    /// Optional CSPRNG; defaults to `io` OS CSPRNG when omitted.
     rng: ?std.Random = null,
-    /// Optional wall-clock timestamp; if omitted, `io` is used to read the realtime clock.
+    /// Optional wall-clock timestamp; defaults to `io` realtime clock when omitted.
     now: ?Io.Timestamp = null,
-    /// Optional `std.Io` used for default CSPRNG and realtime clock when `rng`/`now` are omitted.
+    /// Optional `std.Io` used when `rng` or `now` is omitted.
     io: ?Io = null,
     /// Require peer `close_notify` before EOF.
     strict_close_notify: bool = false,
     /// Optional NSS Key Log writer for Wireshark diagnostics.
     key_log: ?KeyLog = null,
-    /// Populated when the handshake fails due to a peer TLS Alert.
+    /// Populated on handshake failure with the received peer alert or the local fatal alert.
     alert_out: ?*wire.Alert = null,
 };
 
@@ -76,41 +67,41 @@ pub fn handshake(
     output: *Io.Writer,
     config: ServerConfig,
 ) !conn_mod.Connection {
-    var stream = HandshakeStream.init(input, output);
+    var stream = try HandshakeStream.init(input, output);
     defer stream.deinit();
 
     return handshakeInner(&stream, config) catch |err| {
-        if (config.alert_out) |out| out.* = stream.peer_alert orelse wire.Alert.fatal(.internal_error);
-        if (stream.peer_alert == null) {
-            if (wire.alertForError(err)) |desc| stream.sendFatalAlert(desc);
-        }
+        hs_stream.finishError(&stream, config.alert_out, err);
         return err;
     };
 }
 
 fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Connection {
-    var rng_source: std.Random.IoSource = undefined;
-    const rng: std.Random = if (config.rng) |r| r else blk: {
-        const io = config.io orelse return error.TlsMissingIo;
-        rng_source = .{ .io = io };
-        break :blk rng_source.interface();
-    };
-    const now: Io.Timestamp = if (config.now) |ts| ts else blk: {
-        const io = config.io orelse return error.TlsMissingIo;
-        break :blk Io.Timestamp.now(io, .real);
-    };
+    var rt: hs_stream.Runtime = .{};
+    try rt.init(config.rng, config.now, config.io);
+
+    var has_tls13_suite = false;
+    for (config.cipher_suites) |cs| {
+        if (cs.protocolVersion() == .tls_1_3) has_tls13_suite = true;
+    }
+    if (!has_tls13_suite) return error.TlsIllegalParameter;
+
+    var has_supported_group = false;
+    for (config.named_groups) |g| {
+        if (g.isSupported()) has_supported_group = true;
+    }
+    if (!has_supported_group) return error.TlsIllegalParameter;
 
     var transcript = crypto.Transcript.init();
 
-    // 1. Receive ClientHello1.
     const ch1_msg = try stream.nextMessage();
     if (ch1_msg.hs_type != .client_hello) return error.TlsUnexpectedMessage;
     transcript.update(ch1_msg.raw);
 
-    var ch1 = try parseClientHello(ch1_msg.body);
+    const ch1 = try parseClientHello(ch1_msg.body);
     if (!ch1.supports_tls13) return error.TlsUnsupportedVersion;
+    if (!ch1.has_sig_algs) return error.TlsMissingExtension;
 
-    // Select TLS 1.3 cipher suite (server preference).
     const suite = selectCipherSuite(config.cipher_suites, ch1.cipher_suites_raw) orelse
         return error.TlsHandshakeFailure;
     const algo = suite.hashAlgo().?;
@@ -141,7 +132,6 @@ fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Conn
         }
     }
 
-    // Select server identity (static or SNI callback).
     const pair = switch (config.identity) {
         .static => |p| p,
         .select => |sel| sel.select(sni) orelse return error.TlsUnrecognizedName,
@@ -149,8 +139,6 @@ fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Conn
     const server_sig_scheme = pair.key.signatureScheme();
     if (!ch1.supportsSigScheme(server_sig_scheme)) return error.TlsHandshakeFailure;
 
-    // Select key exchange group & share (or issue HelloRetryRequest if none of the client's
-    // offered key_shares match our allowed named_groups).
     var did_hrr = false;
     var selected_group: wire.NamedGroup = undefined;
     var client_share_buf: crypto.KeyShareBuf = .{};
@@ -161,7 +149,6 @@ fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Conn
         @memcpy(client_share_buf.buf[0..match.data.len], match.data);
         client_share_buf.len = match.data.len;
     } else {
-        // No offered key_share matched; find a common supported group for HelloRetryRequest.
         selected_group = ch1.findMatchingGroup(config.named_groups) orelse
             return error.TlsHandshakeFailure;
         did_hrr = true;
@@ -177,22 +164,22 @@ fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Conn
         transcript.update(ch2_msg.raw);
 
         const ch2 = try parseClientHello(ch2_msg.body);
-        if (!ch2.supports_tls13) return error.TlsIllegalParameter;
+        if (!ch2.supports_tls13 or !ch2.has_sig_algs) return error.TlsIllegalParameter;
         if (!mem.eql(u8, ch2.session_id, session_id)) return error.TlsIllegalParameter;
         if (selectCipherSuite(&.{suite}, ch2.cipher_suites_raw) == null) return error.TlsIllegalParameter;
+        // RFC 8446 §4.2.8: CH2 after HRR MUST contain a single KeyShareEntry matching selected_group.
+        if (ch2.share_count != 1) return error.TlsIllegalParameter;
         const ch2_share = ch2.findExactShare(selected_group) orelse return error.TlsIllegalParameter;
         if (ch2_share.len > client_share_buf.buf.len) return error.TlsIllegalParameter;
         @memcpy(client_share_buf.buf[0..ch2_share.len], ch2_share);
         client_share_buf.len = ch2_share.len;
     }
 
-    // 2. Perform key exchange and send ServerHello.
-    var kx_res = try crypto.serverKeyExchange(selected_group, client_share_buf.slice(), rng);
+    var kx_res = try crypto.serverKeyExchange(selected_group, client_share_buf.slice(), rt.rng);
     defer kx_res.shared_secret.zero();
 
     var server_random: [32]u8 = undefined;
-    rng.bytes(&server_random);
-    // Avoid ever colliding with HRR or downgrade sentinel values.
+    rt.rng.bytes(&server_random);
     if (mem.eql(u8, &server_random, &wire.hello_retry_request_random)) server_random[0] ^= 1;
 
     transcript.select(algo);
@@ -209,7 +196,6 @@ fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Conn
         try stream.writeChangeCipherSpec();
     }
 
-    // 3. Derive handshake traffic keys & switch to handshake encryption.
     var ks = crypto.KeySchedule.init(algo);
     defer ks.deinit();
 
@@ -225,30 +211,21 @@ fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Conn
     try stream.setReadCipher(crypto.TrafficCipher.fromTls13Secret(suite, hs_secrets.client));
     stream.setWriteCipher(crypto.TrafficCipher.fromTls13Secret(suite, hs_secrets.server));
 
-    // 4. Send EncryptedExtensions, [CertificateRequest], Certificate, CertificateVerify, Finished.
     try sendEncryptedExtensions(stream, &transcript, sni != null, selected_alpn);
 
     if (config.client_auth != .none) {
         try sendCertificateRequest(stream, &transcript);
     }
 
-    try client_hs.sendTls13Certificate(stream, &transcript, pair);
-    try client_hs.sendTls13CertificateVerify(stream, &transcript, pair.key, algo, .server, rng);
+    try hs_stream.sendCertificate(stream, &transcript, .tls_1_3, pair);
+    try hs_stream.sendTls13CertificateVerify(stream, &transcript, pair.key, algo, .server, rt.rng);
 
-    {
-        const verify_data = crypto.KeySchedule.finishedVerifyData(
-            algo,
-            hs_secrets.server.slice(),
-            transcript.peek(algo),
-        );
-        var fin_buf: [4 + wire.HashAlgo.max_digest_len]u8 = undefined;
-        var enc = wire.Encoder.init(&fin_buf);
-        const m = try enc.beginHandshake(.finished);
-        try enc.writeSlice(verify_data.slice());
-        try enc.endHandshake(m);
-        transcript.update(enc.written());
-        try stream.writeHandshake(enc.written());
-    }
+    const srv_vd = crypto.KeySchedule.finishedVerifyData(
+        algo,
+        hs_secrets.server.slice(),
+        transcript.peek(algo),
+    );
+    try hs_stream.sendFinished(stream, &transcript, srv_vd.slice());
     try stream.flush();
 
     // RFC 8446 §7.1: application traffic secrets derive from Transcript(CH..ServerFinished).
@@ -260,7 +237,6 @@ fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Conn
         kl.writeSecret("SERVER_TRAFFIC_SECRET_0", &ch1.client_random, app_secrets.server.slice());
     }
 
-    // 5. Read Client [Certificate, CertificateVerify], Finished.
     var peer_authenticated = false;
     switch (config.client_auth) {
         .none => {},
@@ -274,46 +250,34 @@ fn handshakeInner(stream: *HandshakeStream, config: ServerConfig) !conn_mod.Conn
                 cert_msg.body,
                 "",
                 .{ .verify_ca = store },
-                now.toSeconds(),
+                rt.now_sec,
                 config.client_auth == .request,
             );
             if (maybe_key) |client_key| {
                 const cv_msg = try stream.nextMessage();
-                if (cv_msg.hs_type != .certificate_verify) return error.TlsUnexpectedMessage;
-                var dec = wire.Decoder.init(cv_msg.body);
-                const sig_scheme = try dec.readEnum(wire.SignatureScheme);
-                const sig = try dec.readVec(u16);
-                try dec.expectEmpty();
-
-                const cv_content = crypto.CertVerifyContent.build(.client, transcript.peek(algo));
-                try client_key.verifySignature(.tls_1_3, sig_scheme, sig, cv_content.slice());
-                transcript.update(cv_msg.raw);
+                try hs_stream.verifyTls13CertificateVerify(cv_msg, &client_key, &transcript, algo, .client);
                 peer_authenticated = true;
             }
         },
     }
 
     const cli_fin = try stream.nextMessage();
-    if (cli_fin.hs_type != .finished) return error.TlsUnexpectedMessage;
     const expected_cli = crypto.KeySchedule.finishedVerifyData(
         algo,
         hs_secrets.client.slice(),
         transcript.peek(algo),
     );
-    if (cli_fin.body.len != expected_cli.len) return error.TlsDecodeError;
-    if (!crypto.timingSafeEql(expected_cli.slice(), cli_fin.body)) {
-        return error.TlsDecryptError;
-    }
+    try hs_stream.verifyFinished(cli_fin, expected_cli.slice(), null);
     try stream.expectAligned();
 
-    const info: conn_mod.HandshakeInfo = .{
+    var info: conn_mod.HandshakeInfo = .{
         .version = .tls_1_3,
         .cipher_suite = suite,
         .named_group = selected_group,
-        .alpn_protocol = selected_alpn,
         .peer_authenticated = peer_authenticated,
         .hello_retry_request = did_hrr,
     };
+    info.setAlpn(selected_alpn);
 
     return conn_mod.Connection.init(
         stream.input,
@@ -336,6 +300,7 @@ const ParsedClientHello = struct {
     session_id: []const u8,
     cipher_suites_raw: []const u8,
     supports_tls13: bool = false,
+    has_sig_algs: bool = false,
     sni: ?[]const u8 = null,
     alpn_raw: ?[]const u8 = null,
     supported_groups_raw: []const u8 = &.{},
@@ -407,20 +372,11 @@ fn parseClientHello(body: []const u8) !ParsedClientHello {
     var exts = try dec.subDecoder(u16);
     try dec.expectEmpty();
 
-    var seen_ext: [32]u16 = undefined;
-    var seen_count: usize = 0;
+    var seen_ext: wire.ExtensionSet = .{};
 
     while (!exts.isEmpty()) {
         const ext_type = try exts.readEnum(wire.ExtensionType);
-        const ext_raw = @backingInt(ext_type);
-        // RFC 8446 §4.2: duplicate extensions in the same block are forbidden.
-        for (seen_ext[0..seen_count]) |prev| {
-            if (prev == ext_raw) return error.TlsIllegalParameter;
-        }
-        if (seen_count < seen_ext.len) {
-            seen_ext[seen_count] = ext_raw;
-            seen_count += 1;
-        }
+        try seen_ext.add(ext_type);
 
         var ext_dec = try exts.subDecoder(u16);
         switch (ext_type) {
@@ -432,6 +388,8 @@ fn parseClientHello(body: []const u8) !ParsedClientHello {
                     const name = try list.readVec(u16);
                     if (name_type == 0) {
                         if (name.len == 0) return error.TlsDecodeError;
+                        // RFC 6066 §3: at most one host_name entry per SNI extension.
+                        if (out.sni != null) return error.TlsIllegalParameter;
                         out.sni = name;
                     }
                 }
@@ -455,12 +413,18 @@ fn parseClientHello(body: []const u8) !ParsedClientHello {
                 const raw = try ext_dec.readVec(u16);
                 try ext_dec.expectEmpty();
                 if (raw.len == 0 or (raw.len % 2) != 0) return error.TlsDecodeError;
+                out.has_sig_algs = true;
                 out.sig_algs_raw = raw;
             },
             .alpn => {
                 const raw = try ext_dec.readVec(u16);
                 try ext_dec.expectEmpty();
                 if (raw.len == 0) return error.TlsDecodeError;
+                var check = wire.Decoder.init(raw);
+                while (!check.isEmpty()) {
+                    const p = try check.readVec(u8);
+                    if (p.len == 0) return error.TlsDecodeError;
+                }
                 out.alpn_raw = raw;
             },
             .key_share => {
@@ -482,6 +446,11 @@ fn parseClientHello(body: []const u8) !ParsedClientHello {
             else => {},
         }
     }
+
+    // RFC 8446 §4.1.2: TLS 1.3 ClientHello MUST have exactly one null compression method.
+    if (out.supports_tls13 and (comp.len != 1 or comp[0] != 0)) {
+        return error.TlsIllegalParameter;
+    }
     return out;
 }
 
@@ -498,13 +467,6 @@ fn selectCipherSuite(server_suites: []const wire.CipherSuite, client_raw: []cons
 }
 
 fn selectAlpn(server_protos: []const []const u8, client_raw: []const u8) !?[]const u8 {
-    // Validate syntax of all offered client protocol names first.
-    var check = wire.Decoder.init(client_raw);
-    while (!check.isEmpty()) {
-        const p = try check.readVec(u8);
-        if (p.len == 0) return error.TlsDecodeError;
-    }
-
     for (server_protos) |sp| {
         var dec = wire.Decoder.init(client_raw);
         while (!dec.isEmpty()) {
@@ -634,4 +596,94 @@ fn sendCertificateRequest(stream: *HandshakeStream, transcript: *crypto.Transcri
 
     transcript.update(enc.written());
     try stream.writeHandshake(enc.written());
+}
+
+test "parseClientHello rejects duplicate extensions, duplicate key_share, bad compression, and duplicate SNI" {
+    var buf: [256]u8 = undefined;
+
+    // 1. Extra non-null compression method in TLS 1.3 ClientHello -> TlsIllegalParameter.
+    {
+        var enc = wire.Encoder.init(&buf);
+        try enc.writeEnum(wire.Version.tls_1_2);
+        try enc.writeSlice(&@as([32]u8, @splat(0)));
+        try enc.writeByte(0);
+        const cs = try enc.beginVec(u16);
+        try enc.writeEnum(wire.CipherSuite.TLS_AES_128_GCM_SHA256);
+        try enc.endVec(u16, cs);
+        try enc.writeVec(u8, &.{ 1, 0 }); // non-compliant for TLS 1.3
+        const exts = try enc.beginVec(u16);
+        const sv = try enc.beginExtension(.supported_versions);
+        const sv_list = try enc.beginVec(u8);
+        try enc.writeEnum(wire.Version.tls_1_3);
+        try enc.endVec(u8, sv_list);
+        try enc.endExtension(sv);
+        try enc.endVec(u16, exts);
+        try std.testing.expectError(error.TlsIllegalParameter, parseClientHello(enc.written()));
+    }
+
+    // 2. Duplicate key_share group -> TlsIllegalParameter.
+    {
+        var enc = wire.Encoder.init(&buf);
+        try enc.writeEnum(wire.Version.tls_1_2);
+        try enc.writeSlice(&@as([32]u8, @splat(0)));
+        try enc.writeByte(0);
+        const cs = try enc.beginVec(u16);
+        try enc.writeEnum(wire.CipherSuite.TLS_AES_128_GCM_SHA256);
+        try enc.endVec(u16, cs);
+        try enc.writeVec(u8, &.{0});
+        const exts = try enc.beginVec(u16);
+        const ks = try enc.beginExtension(.key_share);
+        const ks_list = try enc.beginVec(u16);
+        for (0..2) |_| {
+            try enc.writeEnum(wire.NamedGroup.x25519);
+            try enc.writeVec(u16, "abcd");
+        }
+        try enc.endVec(u16, ks_list);
+        try enc.endExtension(ks);
+        try enc.endVec(u16, exts);
+        try std.testing.expectError(error.TlsIllegalParameter, parseClientHello(enc.written()));
+    }
+
+    // 3. Duplicate host_name in SNI -> TlsIllegalParameter.
+    {
+        var enc = wire.Encoder.init(&buf);
+        try enc.writeEnum(wire.Version.tls_1_2);
+        try enc.writeSlice(&@as([32]u8, @splat(0)));
+        try enc.writeByte(0);
+        const cs = try enc.beginVec(u16);
+        try enc.writeEnum(wire.CipherSuite.TLS_AES_128_GCM_SHA256);
+        try enc.endVec(u16, cs);
+        try enc.writeVec(u8, &.{0});
+        const exts = try enc.beginVec(u16);
+        const sn = try enc.beginExtension(.server_name);
+        const list = try enc.beginVec(u16);
+        try enc.writeByte(0);
+        try enc.writeVec(u16, "a.test");
+        try enc.writeByte(0);
+        try enc.writeVec(u16, "b.test");
+        try enc.endVec(u16, list);
+        try enc.endExtension(sn);
+        try enc.endVec(u16, exts);
+        try std.testing.expectError(error.TlsIllegalParameter, parseClientHello(enc.written()));
+    }
+
+    // 4. Empty ALPN protocol name -> TlsDecodeError even before ALPN selection.
+    {
+        var enc = wire.Encoder.init(&buf);
+        try enc.writeEnum(wire.Version.tls_1_2);
+        try enc.writeSlice(&@as([32]u8, @splat(0)));
+        try enc.writeByte(0);
+        const cs = try enc.beginVec(u16);
+        try enc.writeEnum(wire.CipherSuite.TLS_AES_128_GCM_SHA256);
+        try enc.endVec(u16, cs);
+        try enc.writeVec(u8, &.{0});
+        const exts = try enc.beginVec(u16);
+        const alpn = try enc.beginExtension(.alpn);
+        const list = try enc.beginVec(u16);
+        try enc.writeByte(0); // empty protocol string
+        try enc.endVec(u16, list);
+        try enc.endExtension(alpn);
+        try enc.endVec(u16, exts);
+        try std.testing.expectError(error.TlsDecodeError, parseClientHello(enc.written()));
+    }
 }

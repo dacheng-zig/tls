@@ -152,10 +152,23 @@ pub const Connection = struct {
         return self.peer_alert;
     }
 
+    /// Returns true when the read half is not failed and holds no unread plaintext,
+    /// buffered ciphertext, or incomplete post-handshake messages.
+    /// Call only from the reading task (or when no read is in flight).
+    pub fn isAtRecordBoundary(self: *const Connection) bool {
+        return self.state.load(.acquire) != .failed and
+            self.cleartext.len == 0 and
+            self.input.bufferedLen() == 0 and
+            self.post_hs.isIdle();
+    }
+
     /// Returns the next decrypted application-data slice directly from `input.buffer`
     /// (zero-copy) or `null` on clean EOF (`close_notify`, or record-boundary EOF when
     /// `strict_close_notify` is false). The returned slice is valid until the next
     /// `next()` / `read()` call.
+    ///
+    /// Transport `error.ReadFailed` leaves connection state and any partial record intact
+    /// so transient timeouts or cancellations can be retried without disrupting writes.
     pub fn next(self: *Connection) ReadError!?[]const u8 {
         if (self.cleartext.len > 0) {
             const out = self.cleartext;
@@ -320,7 +333,7 @@ pub const Connection = struct {
         }
 
         // Distinguish clean record-boundary EOF (0 bytes pending) from mid-header truncation.
-        if (self.input.bufferedLen() == 0) {
+        while (self.input.bufferedLen() == 0) {
             self.input.fillMore() catch |err| switch (err) {
                 error.EndOfStream => {
                     if (self.strict_close_notify or !self.post_hs.isIdle()) {
@@ -330,22 +343,20 @@ pub const Connection = struct {
                     self.markPeerClosed();
                     return null;
                 },
-                error.ReadFailed => {
-                    self.state.store(.failed, .release);
-                    return error.ReadFailed;
-                },
+                error.ReadFailed => return error.ReadFailed,
             };
         }
 
-        const hdr_bytes = (self.input.takeArray(wire.record_header_len) catch |err| switch (err) {
+        // Peek header + ciphertext before advancing `input.seek`. Because
+        // `input.buffer.len >= record_header_len + max_ciphertext_len`, a transient
+        // `error.ReadFailed` leaves partial ciphertext intact and `state`/`read_seq`
+        // unchanged so callers can retry reads and keep writing concurrently.
+        const hdr_bytes = (self.input.peekArray(wire.record_header_len) catch |err| switch (err) {
             error.EndOfStream => {
                 self.state.store(.failed, .release);
                 return error.TlsConnectionTruncated;
             },
-            error.ReadFailed => {
-                self.state.store(.failed, .release);
-                return error.ReadFailed;
-            },
+            error.ReadFailed => return error.ReadFailed,
         }).*;
 
         const hdr = wire.RecordHeader.parse(hdr_bytes);
@@ -353,17 +364,17 @@ pub const Connection = struct {
             return self.failRead(error.TlsRecordOverflow);
         }
 
-        const payload = self.input.take(hdr.length) catch |err| switch (err) {
+        const record_len = wire.record_header_len + hdr.length;
+        const record = self.input.peek(record_len) catch |err| switch (err) {
             error.EndOfStream => {
                 self.state.store(.failed, .release);
                 return error.TlsConnectionTruncated;
             },
-            error.ReadFailed => {
-                self.state.store(.failed, .release);
-                return error.ReadFailed;
-            },
+            error.ReadFailed => return error.ReadFailed,
         };
+        self.input.toss(record_len);
 
+        const payload = record[wire.record_header_len..];
         const res = self.read_cipher.decryptRecordInPlace(self.read_seq, hdr, hdr_bytes, payload) catch |err| {
             return self.failRead(err);
         };
@@ -519,6 +530,7 @@ pub const Connection = struct {
 
             const dest = io_w.writableSliceGreedy(1) catch return error.WriteFailed;
             const target = dest[0..@min(dest.len, max_bytes)];
+            self.err = null;
             const n = self.conn.read(target) catch |err| {
                 self.err = err;
                 return error.ReadFailed;
@@ -912,4 +924,157 @@ test "Connection rejects plaintext close_notify injection, interleaved post-HS, 
         defer lenient_conn.deinit();
         try std.testing.expectEqual(@as(?[]const u8, null), try lenient_conn.next());
     }
+}
+
+test "Connection transient ReadFailed preserves framing and allows concurrent writes and retries" {
+    const Step = union(enum) {
+        bytes: []const u8,
+        fail,
+    };
+
+    const StepReader = struct {
+        steps: []const Step,
+        idx: usize = 0,
+        interface: Io.Reader,
+
+        fn init(steps: []const Step, buf: []u8) @This() {
+            return .{
+                .steps = steps,
+                .interface = .{
+                    .vtable = &.{ .stream = streamFn },
+                    .buffer = buf,
+                    .seek = 0,
+                    .end = 0,
+                },
+            };
+        }
+
+        fn streamFn(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", io_r));
+            if (self.idx >= self.steps.len) return error.EndOfStream;
+            const step = self.steps[self.idx];
+            self.idx += 1;
+            switch (step) {
+                .fail => return error.ReadFailed,
+                .bytes => |b| {
+                    const n = @min(b.len, limit.toInt() orelse b.len);
+                    const dest = io_w.writableSliceGreedy(1) catch return error.WriteFailed;
+                    const take = @min(n, dest.len);
+                    @memcpy(dest[0..take], b[0..take]);
+                    io_w.advance(take);
+                    return take;
+                },
+            }
+        }
+    };
+
+    const suite = wire.CipherSuite.TLS_AES_128_GCM_SHA256;
+    const secret = crypto.Transcript.emptyHash(.sha256);
+    const info: HandshakeInfo = .{ .version = .tls_1_3, .cipher_suite = suite, .named_group = .x25519 };
+
+    var enc = crypto.TrafficCipher.fromTls13Secret(suite, secret);
+    defer enc.deinit();
+
+    var rec0_buf: [256]u8 = undefined;
+    const rec0 = rec0_buf[0..enc.encryptRecord(0, .application_data, "hello", &rec0_buf)];
+    var rec1_buf: [256]u8 = undefined;
+    const rec1 = rec1_buf[0..enc.encryptRecord(1, .application_data, "split record", &rec1_buf)];
+    var nst1_buf: [256]u8 = undefined;
+    const nst_part1 = [_]u8{ @backingInt(wire.HandshakeType.new_session_ticket), 0, 0, 14, 1, 2, 3, 4 };
+    const rec2 = nst1_buf[0..enc.encryptRecord(2, .handshake, &nst_part1, &nst1_buf)];
+    var nst2_buf: [256]u8 = undefined;
+    const nst_part2 = [_]u8{ 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
+    const rec3 = nst2_buf[0..enc.encryptRecord(3, .handshake, &nst_part2, &nst2_buf)];
+    var rec4_buf: [256]u8 = undefined;
+    const rec4 = rec4_buf[0..enc.encryptRecord(4, .application_data, "after nst", &rec4_buf)];
+    var rec5_buf: [256]u8 = undefined;
+    const rec5 = rec5_buf[0..enc.encryptRecord(5, .application_data, "truncated", &rec5_buf)];
+
+    const steps = [_]Step{
+        // 1. Zero-byte record-boundary transient failure, then full record.
+        .fail,
+        .{ .bytes = rec0 },
+        // 2. Mid-header (2 bytes) failure, mid-payload failure, then remainder.
+        .{ .bytes = rec1[0..2] },
+        .fail,
+        .{ .bytes = rec1[2..10] },
+        .fail,
+        .{ .bytes = rec1[10..] },
+        // 3. Fragmented post-handshake ticket split by transient failure, then app data.
+        .{ .bytes = rec2 },
+        .fail,
+        .{ .bytes = rec3 },
+        .{ .bytes = rec4 },
+        // 4. Mid-record EOF (true truncation).
+        .{ .bytes = rec5[0..6] },
+    };
+
+    var in_buf: [input_buffer_len]u8 = undefined;
+    var step_r = StepReader.init(&steps, &in_buf);
+    var out_buf: [output_buffer_len]u8 = undefined;
+    var out_w = Io.Writer.fixed(&out_buf);
+
+    var conn = Connection.init(
+        &step_r.interface,
+        &out_w,
+        crypto.TrafficCipher.fromTls13Secret(suite, secret),
+        crypto.TrafficCipher.fromTls13Secret(suite, secret),
+        info,
+        .client,
+        false,
+    );
+    defer conn.deinit();
+
+    // 1. Reader adapter sees ReadFailed at 0-byte boundary; state stays open and writes succeed.
+    var r_buf: [64]u8 = undefined;
+    var tr = conn.reader(&r_buf);
+    var small: [2]u8 = undefined;
+    try std.testing.expectError(error.ReadFailed, tr.interface.readSliceAll(&small));
+    try std.testing.expectEqual(@as(?Connection.ReadError, error.ReadFailed), tr.err);
+    try std.testing.expectEqual(Connection.State.open, conn.state.load(.acquire));
+    try std.testing.expect(conn.isAtRecordBoundary());
+
+    try conn.writeAll("outbound while idle");
+    try std.testing.expect(out_w.buffered().len > 0);
+
+    // Retry clears stale Reader.err and reads record 0 across partial cleartext slices.
+    try tr.interface.readSliceAll(&small);
+    try std.testing.expectEqual(@as(?Connection.ReadError, null), tr.err);
+    try std.testing.expectEqualStrings("he", &small);
+    var rest: [3]u8 = undefined;
+    try tr.interface.readSliceAll(&rest);
+    try std.testing.expectEqualStrings("llo", &rest);
+    try std.testing.expect(conn.isAtRecordBoundary());
+
+    // 2. Mid-header and mid-payload ReadFailed preserve partial ciphertext and decrypt cleanly on retry.
+    try std.testing.expectError(error.ReadFailed, conn.next());
+    try std.testing.expectEqual(Connection.State.open, conn.state.load(.acquire));
+    try std.testing.expect(!conn.isAtRecordBoundary());
+
+    try std.testing.expectError(error.ReadFailed, conn.next());
+    try std.testing.expectEqual(Connection.State.open, conn.state.load(.acquire));
+    try std.testing.expect(!conn.isAtRecordBoundary());
+
+    // Partial cleartext read marks isAtRecordBoundary false until drained.
+    var part: [5]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try conn.read(&part));
+    try std.testing.expectEqualStrings("split", &part);
+    try std.testing.expect(!conn.isAtRecordBoundary());
+    var tail: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 7), try conn.read(&tail));
+    try std.testing.expectEqualStrings(" record", tail[0..7]);
+    try std.testing.expect(conn.isAtRecordBoundary());
+
+    // 3. Transient ReadFailed mid-post-handshake leaves state open and recovers on retry.
+    try std.testing.expectError(error.ReadFailed, conn.next());
+    try std.testing.expectEqual(Connection.State.open, conn.state.load(.acquire));
+    try std.testing.expect(!conn.isAtRecordBoundary());
+    try std.testing.expectEqualStrings("after nst", (try conn.next()).?);
+    try std.testing.expect(conn.isAtRecordBoundary());
+
+    // 4. Genuine mid-record EOF still marks the connection failed and closes writes.
+    try std.testing.expectError(error.TlsConnectionTruncated, conn.next());
+    try std.testing.expectEqual(Connection.State.failed, conn.state.load(.acquire));
+    try std.testing.expect(!conn.isAtRecordBoundary());
+    try std.testing.expectError(error.TlsConnectionClosed, conn.writeAll("blocked"));
 }

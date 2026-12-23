@@ -55,7 +55,7 @@ Zig 标准库 `std.crypto.tls` 目前在生产基础设施场景仍有明显缺�
 使用 `zig fetch` 拉取 `tls`：
 
 ```bash
-zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.1
+zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.2
 ```
 
 在 `build.zig` 中导入模块：

@@ -57,7 +57,7 @@ Legacy and weakened mechanisms are rejected by design:
 Fetch `tls` via `zig fetch`:
 
 ```bash
-zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.1
+zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.2
 ```
 
 Wire the module in `build.zig`:

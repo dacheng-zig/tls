@@ -52,10 +52,16 @@ Zig 标准库 `std.crypto.tls` 目前在生产基础设施场景仍有明显缺�
 
 ## 安装接入
 
-使用 `zig fetch` 拉取 `tls`：
+使用 [`rig`](https://github.com/getzig/rig)（支持 SemVer 版本范围、锁文件与 `rig update` 升级）：
 
 ```bash
-zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.2
+rig add tls --git https://github.com/dacheng-zig/tls --version ^0.1.3
+```
+
+或使用 Zig 原生 `zig fetch`：
+
+```bash
+zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.3
 ```
 
 在 `build.zig` 中导入模块：

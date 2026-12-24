@@ -54,10 +54,16 @@ Legacy and weakened mechanisms are rejected by design:
 
 ## Installation
 
-Fetch `tls` via `zig fetch`:
+Using [`rig`](https://github.com/getzig/rig) (recommended for SemVer constraints, lockfiles, and `rig update`):
 
 ```bash
-zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.2
+rig add tls --git https://github.com/dacheng-zig/tls --version ^0.1.3
+```
+
+Or using Zig's native `zig fetch`:
+
+```bash
+zig fetch --save git+https://github.com/dacheng-zig/tls#0.1.3
 ```
 
 Wire the module in `build.zig`:
